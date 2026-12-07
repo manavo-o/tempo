@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$project"
+revision=9c5ece4f833ab9fe98cfaaae66a3fbaf6ae492a6
+checkout="$project/.upstream/anki"
+mkdir -p "$project/.upstream"
+if [ ! -d "$checkout/.git" ]; then
+    git init -q "$checkout"
+    git -C "$checkout" remote add origin https://github.com/ankitects/anki.git
+fi
+if [ "$(git -C "$checkout" rev-parse HEAD 2>/dev/null || true)" != "$revision" ]; then
+    git -C "$checkout" fetch --depth 1 origin "$revision"
+    git -C "$checkout" checkout --detach FETCH_HEAD
+fi
+git -C "$checkout" submodule update --init --depth 1 ftl/core-repo ftl/qt-repo
+mkdir -p "$checkout/out"
+git -C "$checkout" rev-parse --short=12 HEAD > "$checkout/out/buildhash"
+
+if ! command -v protoc >/dev/null 2>&1 && [ ! -x .upstream/protoc/bin/protoc ] && [ -z "${PROTOC:-}" ]; then
+    case "$(uname -s):$(uname -m)" in
+        Darwin:*)
+            platform=osx-universal_binary
+            digest=99ea004549c139f46da5638187a85bbe422d78939be0fa01af1aa8ab672e395f
+            ;;
+        Linux:x86_64)
+            platform=linux-x86_64
+            digest=96553041f1a91ea0efee963cb16f462f5985b4d65365f3907414c360044d8065
+            ;;
+        Linux:aarch64)
+            platform=linux-aarch_64
+            digest=6c554de11cea04c56ebf8e45b54434019b1cd85223d4bbd25c282425e306ecc2
+            ;;
+        *)
+            echo 'Install protoc 31.1 or newer and run bootstrap again.' >&2
+            exit 1
+            ;;
+    esac
+    archive=$(mktemp "$project/.upstream/protoc-XXXXXX")
+    trap 'rm -f "$archive"' EXIT HUP INT TERM
+    curl --fail --silent --show-error --location \
+        "https://github.com/protocolbuffers/protobuf/releases/download/v31.1/protoc-31.1-$platform.zip" \
+        --output "$archive"
+    echo "$digest  $archive" | shasum -a 256 -c -
+    unzip -oq "$archive" -d .upstream/protoc
+fi
+
+if [ -n "${PROTOC:-}" ] && [ ! -x "$PROTOC" ]; then
+    echo 'When PROTOC is set, use the absolute path to an executable compiler.' >&2
+    exit 1
+fi
+mkdir -p "$project/.upstream/generated"
+(
+    cd "$checkout/proto"
+    "${PROTOC:-$project/script/protoc}" -I . --include_imports --include_source_info \
+        --descriptor_set_out="$project/.upstream/generated/anki_descriptors.bin" anki/*.proto
+)
+printf '%s\n' "Anki backend ready at $revision."

@@ -1,0 +1,41 @@
+[package]
+name = "tempo-review"
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+default = []
+desktop = ["dep:gpui", "dep:wry", "dep:mime_guess", "dep:futures-channel", "dep:serde_json", "dep:unicode-segmentation"]
+
+[dependencies]
+anki = { path = ".upstream/anki/rslib", features = ["rustls"] }
+anki_proto = { path = ".upstream/anki/rslib/proto" }
+anyhow = "1"
+html-escape = "0.2"
+imagesize = "0.13"
+futures-channel = { version = "0.3", optional = true }
+serde_json = { version = "1", optional = true }
+percent-encoding = "2"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["rt"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
+wry = { version = "=0.55.1", default-features = false, features = ["protocol"], optional = true }
+unicode-segmentation = { version = "1", optional = true }
+mime_guess = { version = "2", optional = true }
+
+[[bin]]
+name = "tempo"
+path = "src/bin/tempo.rs"
+required-features = ["desktop"]
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

@@ -1,0 +1,6 @@
+[env]
+DESCRIPTORS_BIN = { value = ".upstream/generated/anki_descriptors.bin", relative = true }
+PROTOC = { value = "script/protoc", relative = true }
+
+[net]
+git-fetch-with-cli = true

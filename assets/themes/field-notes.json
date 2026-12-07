@@ -1,0 +1,16 @@
+{
+  "base": "light",
+  "window": "#F2F2ED",
+  "toolbar": "#E5E7DB",
+  "surface": "#FCFCF7",
+  "alternate": "#F4F5EC",
+  "text": "#202720",
+  "subdued": "#485448",
+  "border": "#AEB4A6",
+  "accent": "#355345",
+  "selected": "#D7E1D5",
+  "hover": "#E3E9DF",
+  "new": "#214F81",
+  "learning": "#942D2D",
+  "due": "#305A35"
+}

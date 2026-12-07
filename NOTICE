@@ -1,0 +1,30 @@
+Tempo is distributed under the GNU Affero General Public License v3.0 or later.
+The source distribution contains the code for Tempo and a bootstrap script for
+the exact Anki source revision used by the release.
+
+Anki Rust backend
+Copyright Anki Software, LLC and contributors
+AGPL-3.0-or-later, with portions under BSD-3-Clause
+https://github.com/ankitects/anki/tree/9c5ece4f833ab9fe98cfaaae66a3fbaf6ae492a6
+
+GPUI 0.2.2
+Copyright Zed Industries and contributors
+Apache-2.0
+https://crates.io/crates/gpui/0.2.2
+
+Wry 0.55.1
+Copyright Tauri Programme within The Commons Conservancy and contributors
+Apache-2.0 OR MIT
+https://crates.io/crates/wry/0.55.1
+
+MathJax 3.2.2
+Copyright The MathJax Consortium and contributors
+Apache-2.0
+https://www.npmjs.com/package/mathjax/v/3.2.2
+The distributed asset is es5/tex-svg-full.js. Its license appears in
+assets/mathjax/LICENSE. The upstream npm tarball SHA-256 is
+1b9c0a1c44df864e915690558e72adb9cc5203360daefd385084ced3b6c64c09.
+
+The native text input adapts the GPUI examples/input.rs implementation.
+A copy of GPUI's Apache 2.0 license appears in
+assets/licenses/GPUI-APACHE-2.0.

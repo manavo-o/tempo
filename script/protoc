@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if command -v protoc >/dev/null 2>&1; then
+    exec protoc "$@"
+fi
+if [ -x "$project/.upstream/protoc/bin/protoc" ]; then
+    exec "$project/.upstream/protoc/bin/protoc" "$@"
+fi
+echo 'Protocol Buffers compiler missing. Run ./script/bootstrap.' >&2
+exit 1

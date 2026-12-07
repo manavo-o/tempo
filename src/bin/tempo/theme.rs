@@ -1,0 +1,282 @@
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use gpui::{Global, Hsla, rgb, rgba};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+    HighContrast,
+    Custom,
+}
+
+impl Theme {
+    pub const ALL: [Self; 4] = [Self::Light, Self::Dark, Self::HighContrast, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::HighContrast => "High contrast",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::HighContrast => "high-contrast",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn load(folder: &Path) -> (Self, Palette) {
+        let saved = fs::read_to_string(folder.join("theme")).unwrap_or_default();
+        let choice = Self::ALL
+            .into_iter()
+            .find(|theme| theme.key() == saved.trim())
+            .unwrap_or(Self::Light);
+        choice
+            .palette(folder)
+            .map(|palette| (choice, palette))
+            .unwrap_or((Self::Light, Palette::LIGHT))
+    }
+
+    pub fn apply(self, folder: &Path) -> Result<Palette> {
+        let palette = self.palette(folder)?;
+        fs::create_dir_all(folder)?;
+        let temporary = tempfile::NamedTempFile::new_in(folder)?;
+        fs::write(temporary.path(), self.key())?;
+        temporary.persist(folder.join("theme"))?;
+        Ok(palette)
+    }
+
+    fn palette(self, folder: &Path) -> Result<Palette> {
+        match self {
+            Self::Light => Ok(Palette::LIGHT),
+            Self::Dark => Ok(Palette::DARK),
+            Self::HighContrast => Ok(Palette::CONTRAST),
+            Self::Custom => {
+                let path = folder.join("theme.json");
+                let file =
+                    fs::File::open(&path).with_context(|| format!("Open {}", path.display()))?;
+                let document = serde_json::from_reader(file).context("Invalid theme JSON")?;
+                Palette::custom(document)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub window: u32,
+    pub toolbar: u32,
+    pub surface: u32,
+    pub alternate: u32,
+    pub hover: u32,
+    pub border: u32,
+    pub text: u32,
+    pub subdued: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    pub selected: u32,
+    pub new: u32,
+    pub learning: u32,
+    pub due: u32,
+    pub dark: bool,
+}
+impl Global for Palette {}
+
+impl Palette {
+    const LIGHT: Self = Self {
+        window: 0xf5f5f7,
+        toolbar: 0xffffff,
+        surface: 0xffffff,
+        alternate: 0xe5e5ea,
+        hover: 0xe5e5ea,
+        border: 0xd1d1d6,
+        text: 0x1d1d1f,
+        subdued: 0x6e6e73,
+        accent: 0x007aff,
+        on_accent: 0xffffff,
+        selected: 0xd6e8ff,
+        new: 0x007aff,
+        learning: 0xff3b30,
+        due: 0x34c759,
+        dark: false,
+    };
+    const DARK: Self = Self {
+        window: 0x1c1c1e,
+        toolbar: 0x2c2c2e,
+        surface: 0x2c2c2e,
+        alternate: 0x3a3a3c,
+        hover: 0x3a3a3c,
+        border: 0x48484a,
+        text: 0xffffff,
+        subdued: 0x98989d,
+        accent: 0x0a84ff,
+        on_accent: 0xffffff,
+        selected: 0x1c3a5e,
+        new: 0x0a84ff,
+        learning: 0xff453a,
+        due: 0x30d158,
+        dark: true,
+    };
+    const CONTRAST: Self = Self {
+        window: 0xffffff,
+        toolbar: 0xffffff,
+        surface: 0xffffff,
+        alternate: 0xf1f1f1,
+        hover: 0xe4e4e4,
+        border: 0x313131,
+        text: 0x000000,
+        subdued: 0x242424,
+        accent: 0x003b76,
+        on_accent: 0xffffff,
+        selected: 0xcadeff,
+        new: 0x00438e,
+        learning: 0x8f0000,
+        due: 0x194d00,
+        dark: false,
+    };
+
+    /// Translucent window glass tint derived from `self.window` (pairs with `NSVisualEffectView`).
+    pub fn window_glass(self) -> Hsla {
+        with_alpha(self.window, if self.dark { 0.38 } else { 0.52 })
+    }
+
+    /// Translucent surface glass tint derived from `self.surface`.
+    pub fn surface_glass(self) -> Hsla {
+        with_alpha(self.surface, if self.dark { 0.76 } else { 0.82 })
+    }
+
+    /// Translucent grouped card background.
+    pub fn card_bg(self) -> Hsla {
+        with_alpha(self.surface, if self.dark { 0.78 } else { 0.85 })
+    }
+
+    /// Elevated control / popover background.
+    pub fn elevated_bg(self) -> Hsla {
+        with_alpha(self.alternate, if self.dark { 0.82 } else { 0.88 })
+    }
+
+    /// 1px specular hairline border (`rgba(255,255,255,0.12)` dark, `rgba(0,0,0,0.08)` light).
+    pub fn hairline(self) -> Hsla {
+        if self.dark {
+            rgba(0xffffff1f).into()
+        } else {
+            rgba(0x00000014).into()
+        }
+    }
+
+    /// Subtle 1px top inner highlight for glass cards and capsule controls.
+    pub fn inner_highlight(self) -> Hsla {
+        if self.dark {
+            rgba(0xffffff1a).into()
+        } else {
+            rgba(0xffffff99).into()
+        }
+    }
+
+    /// Capsule / pill resting background.
+    pub fn pill_bg(self) -> Hsla {
+        if self.dark {
+            rgba(0xffffff14).into()
+        } else {
+            rgba(0x0000000d).into()
+        }
+    }
+
+    /// Capsule / pill hover background.
+    pub fn pill_hover(self) -> Hsla {
+        if self.dark {
+            rgba(0xffffff33).into()
+        } else {
+            rgba(0x00000024).into()
+        }
+    }
+
+    /// Soft translucent accent tint for active selections and badges.
+    pub fn accent_tint(self) -> Hsla {
+        with_alpha(self.accent, if self.dark { 0.22 } else { 0.14 })
+    }
+
+    pub fn green(self) -> Hsla {
+        rgb(if self.dark { 0x30d158 } else { 0x34c759 }).into()
+    }
+
+    pub fn orange(self) -> Hsla {
+        rgb(if self.dark { 0xff9f0a } else { 0xff9500 }).into()
+    }
+
+    pub fn red(self) -> Hsla {
+        rgb(if self.dark { 0xff453a } else { 0xff3b30 }).into()
+    }
+
+    fn custom(value: Value) -> Result<Self> {
+        let mut palette = match value.get("base").and_then(Value::as_str) {
+            Some("dark") => Self::DARK,
+            Some("high-contrast") => Self::CONTRAST,
+            Some("light") | None => Self::LIGHT,
+            Some(_) => bail!("Theme base must be light, dark, or high-contrast."),
+        };
+        let object = value.as_object().context("Theme must be a JSON object.")?;
+        for (key, value) in object {
+            let color = match key.as_str() {
+                "base" => continue,
+                "window" => &mut palette.window,
+                "toolbar" => &mut palette.toolbar,
+                "surface" => &mut palette.surface,
+                "alternate" => &mut palette.alternate,
+                "hover" => &mut palette.hover,
+                "border" => &mut palette.border,
+                "text" => &mut palette.text,
+                "subdued" => &mut palette.subdued,
+                "accent" => &mut palette.accent,
+                "on_accent" => &mut palette.on_accent,
+                "selected" => &mut palette.selected,
+                "new" => &mut palette.new,
+                "learning" => &mut palette.learning,
+                "due" => &mut palette.due,
+                _ => bail!("Unknown theme color {key}."),
+            };
+            let hex = value
+                .as_str()
+                .and_then(|hex| hex.strip_prefix('#'))
+                .filter(|hex| hex.len() == 6)
+                .with_context(|| format!("Use #RRGGBB for {key}."))?;
+            *color = u32::from_str_radix(hex, 16)
+                .with_context(|| format!("Invalid color for {key}."))?;
+        }
+        Ok(palette)
+    }
+}
+
+fn with_alpha(hex: u32, alpha: f32) -> Hsla {
+    let mut color = rgb(hex);
+    color.a = alpha;
+    color.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_builtin_and_custom_themes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        Theme::Dark.apply(dir.path())?;
+        assert_eq!(Theme::load(dir.path()).0, Theme::Dark);
+        fs::write(
+            dir.path().join("theme.json"),
+            r##"{"base":"light","accent":"#174620"}"##,
+        )?;
+        assert_eq!(Theme::Custom.apply(dir.path())?.accent, 0x174620);
+        assert_eq!(Theme::load(dir.path()).0, Theme::Custom);
+        Ok(())
+    }
+}

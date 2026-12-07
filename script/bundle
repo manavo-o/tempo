@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 2 ]; then
+    echo 'Usage: script/bundle PATH_TO_TEMPO PATH_TO_TEMPO_APP' >&2
+    exit 2
+fi
+executable=$1
+app=$2
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m 644 "$project/README.md" "$project/NOTICE" "$project/LICENSE" "$app/Contents/Resources/"
+install -m 644 "$project/assets/mathjax/LICENSE" "$app/Contents/Resources/MathJax-LICENSE"
+install -m 644 "$project/assets/licenses/GPUI-APACHE-2.0" "$project/assets/themes/field-notes.json" "$app/Contents/Resources/"
+install -m 755 "$executable" "$app/Contents/MacOS/Tempo"
+icon_plist=""
+if [ -d "$project/assets/Tempo.icon" ] && command -v xcrun >/dev/null 2>&1 && xcrun --find actool >/dev/null 2>&1; then
+    partial_plist=$(mktemp "${TMPDIR:-/tmp}/tempo-icon-plist.XXXXXX")
+    if xcrun actool --compile "$app/Contents/Resources" \
+        --platform macosx \
+        --minimum-deployment-target 12.0 \
+        --app-icon Tempo \
+        --output-partial-info-plist "$partial_plist" \
+        "$project/assets/Tempo.icon" >/dev/null 2>&1; then
+        icon_plist='
+    <key>CFBundleIconFile</key><string>Tempo</string>
+    <key>CFBundleIconName</key><string>Tempo</string>'
+    fi
+    rm -f "$partial_plist"
+fi
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Tempo</string>
+    <key>CFBundleIdentifier</key><string>studio.temporeview.desktop</string>
+    <key>CFBundleName</key><string>Tempo</string>
+    <key>CFBundleDisplayName</key><string>Tempo</string>$icon_plist
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$app"
