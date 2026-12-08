@@ -1,16 +1,18 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Application, Bounds, Context, Div, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div, font, point, px, rgb,
-    size, uniform_list,
+    Animation, AnimationExt, AnyElement, App, AppContext, Application, Bounds, Context, Div,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div, font, point, px,
+    rgb, size, uniform_list,
 };
 use tempo_review::presentation::Presentation;
 use tempo_review::study::{Rating, StudyView};
@@ -21,9 +23,40 @@ use crate::worker::{Request, Worker};
 #[path = "screens.rs"]
 mod screens;
 use crate::input::TextInput;
-use crate::macos_bridge::{MacScreen, attach_window, sync_window};
+use crate::macos_bridge::{MacScreen, attach_window_with_waker, haptic_alignment, sync_window};
+use crate::motion;
 use crate::theme::{Palette, Theme};
 use screens::{Desktop, Screen};
+
+struct WakeSignal(Mutex<(bool, Option<Waker>)>);
+
+impl WakeSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new((false, None))))
+    }
+
+    fn notify(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.0 = true;
+            if let Some(waker) = guard.1.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            let mut guard = self.0.lock().expect("wake signal lock");
+            if std::mem::take(&mut guard.0) {
+                Poll::Ready(())
+            } else {
+                guard.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
 
 pub(crate) fn support_directory() -> Result<PathBuf> {
     if let Some(directory) = std::env::var_os("TEMPO_DATA_DIR").filter(|path| !path.is_empty()) {
@@ -101,12 +134,14 @@ pub fn run() -> Result<()> {
                     let focus = cx.focus_handle();
                     focus.focus(window);
                     let (tx, mut rx) = futures_channel::mpsc::unbounded::<MacScreen>();
-                    attach_window(window, palette.dark, MacScreen::Decks, tx);
+                    let mac_wake = WakeSignal::new();
+                    let mac_wake_tx = mac_wake.clone();
+                    attach_window_with_waker(window, palette.dark, MacScreen::Decks, tx, move || {
+                        mac_wake_tx.notify();
+                    });
                     cx.spawn_in(window, async move |app, cx| {
                         loop {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(50))
-                                .await;
+                            mac_wake.wait().await;
                             let mut next_screen = None;
                             let mut closed = false;
                             loop {
@@ -122,6 +157,7 @@ pub fn run() -> Result<()> {
                             if let Some(mac_screen) = next_screen {
                                 let keep_going = app
                                     .update_in(cx, |this: &mut Tempo, window, cx| {
+                                        let prev = this.desktop.screen;
                                         match mac_screen {
                                             MacScreen::Decks => {
                                                 this.go(Screen::Decks, window, cx)
@@ -138,6 +174,11 @@ pub fn run() -> Result<()> {
                                                 this.go(Screen::Preferences, window, cx)
                                             }
                                         }
+                                        if this.desktop.screen != prev {
+                                            haptic_alignment();
+                                        } else {
+                                            this.force_mac_sync = true;
+                                        }
                                         cx.notify();
                                     })
                                     .is_ok();
@@ -151,6 +192,12 @@ pub fn run() -> Result<()> {
                         }
                     })
                     .detach();
+                    let web_wake = WakeSignal::new();
+                    let web = Rc::new(RefCell::new(Surface::default()));
+                    {
+                        let wake = web_wake.clone();
+                        web.borrow_mut().set_ipc_waker(move || wake.notify());
+                    }
                     let mut app = Tempo {
                         worker,
                         desktop: Desktop::new(theme, folder, cx),
@@ -162,12 +209,18 @@ pub fn run() -> Result<()> {
                         answer: false,
                         comparison: None,
                         shown: Instant::now(),
-                        web: Rc::default(),
+                        web,
                         web_idle: None,
                         web_ipc: None,
+                        web_wake,
                         last_mac_dark: palette.dark,
                         last_mac_screen: MacScreen::Decks,
+                        force_mac_sync: false,
+                        dismissed_message: None,
+                        toast_timer: None,
+                        last_toast_key: None,
                     };
+                    app.desktop.sync_input_themes(palette.selection_bg(), cx);
                     app.submit(initial, window, cx);
                     app
                 })
@@ -196,8 +249,13 @@ struct Tempo {
     web: Rc<RefCell<Surface>>,
     web_idle: Option<gpui::Task<()>>,
     web_ipc: Option<gpui::Task<()>>,
+    web_wake: Arc<WakeSignal>,
     last_mac_dark: bool,
     last_mac_screen: MacScreen,
+    force_mac_sync: bool,
+    dismissed_message: Option<String>,
+    toast_timer: Option<gpui::Task<()>>,
+    last_toast_key: Option<String>,
 }
 
 impl Tempo {
@@ -244,9 +302,16 @@ impl Tempo {
                 | Request::SetDeck(..)
                 | Request::ForgetCards(..)
                 | Request::SetDueDate(..)
+                | Request::CustomStudy(..)
+                | Request::AddTags(..)
+                | Request::RemoveTags(..)
+                | Request::RepositionCards(..)
+                | Request::FindAndReplace(..)
+                | Request::ChangeNotetypeBulk(..)
         );
         self.busy = true;
         self.error = None;
+        self.dismissed_message = None;
         if is_full_sync {
             self.desktop.full_sync_prompt = false;
         }
@@ -306,25 +371,53 @@ impl Tempo {
     }
 
     pub(super) fn update_surface(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.desktop.has_active_modal() {
+            self.web.borrow_mut().hide();
+            return;
+        }
+        let palette = *cx.global::<Palette>();
+        self.web.borrow_mut().set_surface_rgb(palette.surface_rgb());
         if self.desktop.screen == Screen::Review
             && let Some(view) = &self.view
             && let Some(Presentation::Web(card)) = view.card.as_ref().map(|card| &card.presentation)
         {
             self.web_idle = None;
-            self.web.borrow_mut().show(
-                card.document_with_appearance(
-                    self.answer,
-                    self.comparison.as_deref(),
-                    cx.global::<Palette>().dark,
-                ),
+            let payload = card.payload_with_appearance(
+                self.answer,
+                self.comparison.as_deref(),
+                palette.dark,
+            );
+            let body_class = format!(
+                "card card{}{}",
+                payload.template_number,
+                if payload.dark {
+                    " nightMode night_mode"
+                } else {
+                    ""
+                }
+            );
+            let html_class = if payload.dark {
+                "nightMode night_mode".to_owned()
+            } else {
+                String::new()
+            };
+            self.web.borrow_mut().show_payload(
+                crate::web::CardPayload {
+                    html_class,
+                    body_class,
+                    side: payload.side.to_owned(),
+                    css: payload.css,
+                    html: payload.html,
+                    dark: payload.dark,
+                    has_math: payload.needs_mathjax,
+                },
                 view.media.clone(),
             );
             if self.web_ipc.is_none() {
+                let wake = self.web_wake.clone();
                 self.web_ipc = Some(cx.spawn_in(window, async move |entity, cx| {
                     loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(50))
-                            .await;
+                        wake.wait().await;
                         let keep_going = entity
                             .update_in(cx, |this, window, cx| {
                                 if this.desktop.screen != Screen::Review {
@@ -435,6 +528,7 @@ impl Tempo {
             && self.web.borrow().error.is_none()
             && let Some(card) = self.view.as_ref().and_then(|view| view.card.as_ref())
         {
+            haptic_alignment();
             let elapsed = self.shown.elapsed().as_millis().min(u32::MAX as u128) as u32;
             self.submit(Request::Grade(card.ticket, rating, elapsed), window, cx);
         }
@@ -452,9 +546,17 @@ impl Tempo {
             self.cancel_deck_form(window, cx);
         } else if self.desktop.has_deck_form() && no_cmd && key.key == "enter" {
             self.save_deck_form(window, cx);
+        } else if no_cmd && key.key == "escape" && self.desktop.close_active_modal() {
+            self.update_surface(window, cx);
+            self.focus.focus(window);
+            cx.notify();
+        } else if no_cmd && key.key == "enter" && self.submit_active_modal(window, cx) {
+            // Handled active modal Enter submit.
         } else if no_cmd
             && key.key == "tab"
             && (self.desktop.screen == Screen::Add
+                || self.desktop.screen == Screen::Sync
+                || self.desktop.has_active_modal()
                 || (self.desktop.screen == Screen::Browse && self.desktop.has_note()))
             && self.desktop.focus_next_field(key.modifiers.shift, window, cx)
         {
@@ -464,10 +566,18 @@ impl Tempo {
             self.save_note(false, window, cx);
         } else if key.modifiers.platform
             && key.key == "enter"
-            && self.desktop.screen == Screen::Browse
-            && self.desktop.has_note()
+            && ((self.desktop.screen == Screen::Browse && self.desktop.has_note())
+                || (self.desktop.screen == Screen::Review && self.desktop.review_edit))
         {
             self.save_note(true, window, cx);
+        } else if key.modifiers.platform
+            && !key.modifiers.shift
+            && !key.modifiers.control
+            && !key.modifiers.alt
+            && key.key.eq_ignore_ascii_case("f")
+            && self.desktop.screen == Screen::Browse
+        {
+            self.desktop.focus_query(window, cx);
         } else if self.desktop.screen == Screen::Browse
             && no_cmd
             && key.key == "enter"
@@ -494,14 +604,32 @@ impl Tempo {
             && !key.modifiers.control
             && !key.modifiers.alt
             && self.desktop.screen == Screen::Review
-            && matches!(key.key.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7")
+            && matches!(key.key.as_str(), "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7")
         {
             let flag = key.key.parse::<u32>().unwrap_or(0);
             self.flag_current_card(flag, window, cx);
+        } else if key.modifiers.platform
+            && !key.modifiers.shift
+            && !key.modifiers.control
+            && !key.modifiers.alt
+            && self.desktop.screen != Screen::Review
+            && matches!(key.key.as_str(), "1" | "2" | "3" | "4" | "5")
+        {
+            match key.key.as_str() {
+                "1" => self.go(Screen::Decks, window, cx),
+                "2" => self.open_add(window, cx),
+                "3" => self.go(Screen::Browse, window, cx),
+                "4" => self.go(Screen::Stats, window, cx),
+                "5" => self.go(Screen::Sync, window, cx),
+                _ => {}
+            }
         } else if no_cmd {
             let screen = self.desktop.screen;
             match key.key.as_str() {
-                "escape" if self.desktop.close_active_modal() => cx.notify(),
+                "escape" if self.desktop.close_active_modal() => {
+                    self.update_surface(window, cx);
+                    cx.notify();
+                }
                 "escape" if matches!(screen, Screen::Review | Screen::Overview) => {
                     self.go(Screen::Decks, window, cx)
                 }
@@ -587,6 +715,10 @@ impl Tempo {
 impl Render for Tempo {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = *cx.global::<Palette>();
+        self.desktop.sync_input_themes(colors.selection_bg(), cx);
+        if self.desktop.step_animations() {
+            window.request_animation_frame();
+        }
         let mac_screen = match self.desktop.screen {
             Screen::Decks | Screen::Overview | Screen::Review => MacScreen::Decks,
             Screen::Add => MacScreen::Add,
@@ -595,12 +727,61 @@ impl Render for Tempo {
             Screen::Sync => MacScreen::Sync,
             Screen::Preferences => MacScreen::Preferences,
         };
-        if colors.dark != self.last_mac_dark || mac_screen != self.last_mac_screen {
+        if self.force_mac_sync
+            || colors.dark != self.last_mac_dark
+            || mac_screen != self.last_mac_screen
+        {
+            self.force_mac_sync = false;
             self.last_mac_dark = colors.dark;
             self.last_mac_screen = mac_screen;
             sync_window(window, colors.dark, mac_screen);
         }
+
+        let active_toast: Option<(bool, String)> = if let Some(error) = &self.error {
+            Some((true, error.clone()))
+        } else if let Some(message) = self
+            .view
+            .as_ref()
+            .and_then(|view| view.message.as_ref())
+            .filter(|msg| self.dismissed_message.as_ref() != Some(*msg))
+        {
+            Some((false, message.clone()))
+        } else {
+            None
+        };
+
+        let toast_key = active_toast
+            .as_ref()
+            .map(|(is_err, text)| format!("{is_err}:{text}"));
+        if toast_key != self.last_toast_key {
+            self.last_toast_key = toast_key.clone();
+            if toast_key.is_some() {
+                let expected = toast_key.clone();
+                self.toast_timer = Some(cx.spawn_in(window, async move |entity, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(3500))
+                        .await;
+                    let _ = entity.update_in(cx, |this, _, cx| {
+                        if this.last_toast_key == expected {
+                            if this.error.is_some() {
+                                this.error = None;
+                            } else if let Some(msg) =
+                                this.view.as_ref().and_then(|v| v.message.clone())
+                            {
+                                this.dismissed_message = Some(msg);
+                            }
+                            this.last_toast_key = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            } else {
+                self.toast_timer = None;
+            }
+        }
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -612,28 +793,95 @@ impl Render for Tempo {
             .on_key_down(cx.listener(Self::handle_keys))
             .child(self.toolbar(colors, cx))
             .child(self.screen(colors, cx))
-            .children(self.error.as_ref().map(|error| {
+            .children(active_toast.map(|(is_err, text)| {
+                let text_for_dismiss = text.clone();
                 div()
-                    .px(px(16.))
-                    .py(px(7.))
-                    .border_t_1()
-                    .border_color(colors.hairline())
-                    .text_color(colors.red())
-                    .child(error.clone())
-            }))
-            .children(
-                self.view
-                    .as_ref()
-                    .and_then(|view| view.message.as_ref())
-                    .map(|message| {
+                    .id("toast-capsule-wrap")
+                    .absolute()
+                    .bottom(px(18.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(24.))
+                    .child(
                         div()
-                            .px(px(16.))
-                            .py(px(7.))
-                            .border_t_1()
+                            .id(("toast-capsule", is_err as usize))
+                            .max_w(px(560.))
+                            .max_h(px(64.))
+                            .overflow_hidden()
+                            .rounded_full()
+                            .bg(colors.elevated_bg())
+                            .border_1()
                             .border_color(colors.hairline())
-                            .text_color(rgb(colors.subdued))
-                            .child(message.clone())
-                    }),
-            )
+                            .shadow(screens::toast_shadow(colors))
+                            .px(px(14.))
+                            .py(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .flex_none()
+                                    .bg(if is_err {
+                                        colors.red()
+                                    } else {
+                                        rgb(colors.accent).into()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_err {
+                                        colors.red()
+                                    } else {
+                                        rgb(colors.text).into()
+                                    })
+                                    .child(text),
+                            )
+                            .child(
+                                div()
+                                    .id("toast-dismiss")
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .rounded_full()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(colors.subdued))
+                                    .hover(|s| s.bg(colors.pill_hover()).text_color(rgb(colors.text)))
+                                    .child("✕")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_err {
+                                            this.error = None;
+                                        } else {
+                                            this.dismissed_message = Some(text_for_dismiss.clone());
+                                        }
+                                        this.last_toast_key = None;
+                                        this.toast_timer = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .with_animation(
+                                ("toast-enter", is_err as usize),
+                                Animation::new(motion::NORMAL)
+                                    .with_easing(motion::apple_snappy_spring),
+                                |el, delta| {
+                                    el.opacity(delta)
+                                        .mb(px((1.0 - delta) * -12.0))
+                                },
+                            ),
+                    )
+            }))
     }
 }
