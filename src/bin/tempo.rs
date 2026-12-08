@@ -17,6 +17,9 @@ mod worker;
 #[path = "tempo/input.rs"]
 mod input;
 #[cfg(target_os = "macos")]
+#[path = "tempo/motion.rs"]
+pub mod motion;
+#[cfg(target_os = "macos")]
 #[path = "tempo/theme.rs"]
 mod theme;
 #[cfg(all(target_os = "macos", feature = "desktop"))]

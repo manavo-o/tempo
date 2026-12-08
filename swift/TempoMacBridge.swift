@@ -22,21 +22,24 @@ private final class TempoNavModel: ObservableObject {
     @Published var isDark: Bool
     var ctx: UnsafeMutableRawPointer?
     var navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?
+    var cleanupCallback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
 
     init(
         activeScreen: Int32,
         isDark: Bool,
         ctx: UnsafeMutableRawPointer?,
-        navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?
+        navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?,
+        cleanupCallback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
     ) {
         self.activeScreen = activeScreen
         self.isDark = isDark
         self.ctx = ctx
         self.navCallback = navCallback
+        self.cleanupCallback = cleanupCallback
     }
 
     func select(_ index: Int32) {
-        activeScreen = index
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         navCallback?(ctx, index)
     }
 }
@@ -44,8 +47,8 @@ private final class TempoNavModel: ObservableObject {
 private struct TempoPillButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.spring(response: 0.2, dampingFraction: 0.7), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.spring(response: 0.16, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
 
@@ -159,17 +162,20 @@ private final class WindowBridgeState {
     let model: TempoNavModel
     let backdropView: NSView
     let hostingView: NSHostingView<TempoNavBarView>
+    var closeObserver: NSObjectProtocol?
 
     init(
         window: NSWindow,
         model: TempoNavModel,
         backdropView: NSView,
-        hostingView: NSHostingView<TempoNavBarView>
+        hostingView: NSHostingView<TempoNavBarView>,
+        closeObserver: NSObjectProtocol?
     ) {
         self.window = window
         self.model = model
         self.backdropView = backdropView
         self.hostingView = hostingView
+        self.closeObserver = closeObserver
     }
 }
 
@@ -200,10 +206,12 @@ private func attachOnMain(
     isDark: Bool,
     activeScreen: Int32,
     ctx: UnsafeMutableRawPointer?,
-    navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?
+    navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?,
+    cleanupCallback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
 ) {
     let nsView = Unmanaged<NSView>.fromOpaque(nsViewPtr).takeUnretainedValue()
     guard let nsWindow = nsView.window, let contentView = nsWindow.contentView else {
+        cleanupCallback?(ctx)
         return
     }
 
@@ -212,8 +220,12 @@ private func attachOnMain(
         configureWindow(nsWindow, isDark: isDark)
         existing.model.isDark = isDark
         existing.model.activeScreen = activeScreen
+        if let oldCtx = existing.model.ctx, oldCtx != ctx {
+            existing.model.cleanupCallback?(oldCtx)
+        }
         existing.model.ctx = ctx
         existing.model.navCallback = navCallback
+        existing.model.cleanupCallback = cleanupCallback
         return
     }
 
@@ -226,11 +238,14 @@ private func attachOnMain(
         activeScreen: activeScreen,
         isDark: isDark,
         ctx: ctx,
-        navCallback: navCallback
+        navCallback: navCallback,
+        cleanupCallback: cleanupCallback
     )
     let hostingView = NSHostingView(rootView: TempoNavBarView(model: model))
     hostingView.translatesAutoresizingMaskIntoConstraints = false
+    hostingView.clipsToBounds = false
     hostingView.wantsLayer = true
+    hostingView.layer?.masksToBounds = false
     hostingView.layer?.backgroundColor = NSColor.clear.cgColor
 
     contentView.addSubview(hostingView, positioned: .above, relativeTo: nsView)
@@ -246,11 +261,33 @@ private func attachOnMain(
         hostingView.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
     ])
 
+    let observer = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification,
+        object: nsWindow,
+        queue: .main
+    ) { _ in
+        MainActor.assumeIsolated {
+            if let state = attachedWindows.removeValue(forKey: key) {
+                if let obs = state.closeObserver {
+                    NotificationCenter.default.removeObserver(obs)
+                    state.closeObserver = nil
+                }
+                state.backdropView.removeFromSuperview()
+                state.hostingView.removeFromSuperview()
+                if let ptr = state.model.ctx {
+                    state.model.cleanupCallback?(ptr)
+                    state.model.ctx = nil
+                }
+            }
+        }
+    }
+
     attachedWindows[key] = WindowBridgeState(
         window: nsWindow,
         model: model,
         backdropView: backdrop,
-        hostingView: hostingView
+        hostingView: hostingView,
+        closeObserver: observer
     )
 }
 
@@ -279,7 +316,8 @@ public func tempo_mac_attach_window(
     isDark: Bool,
     activeScreen: Int32,
     ctx: UnsafeMutableRawPointer?,
-    navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?
+    navCallback: (@convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)?,
+    cleanupCallback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
 ) {
     if Thread.isMainThread {
         MainActor.assumeIsolated {
@@ -288,14 +326,19 @@ public func tempo_mac_attach_window(
                 isDark: isDark,
                 activeScreen: activeScreen,
                 ctx: ctx,
-                navCallback: navCallback
+                navCallback: navCallback,
+                cleanupCallback: cleanupCallback
             )
         }
     } else {
         let addr = UInt(bitPattern: nsViewPtr)
         let ctxAddr = ctx.map { UInt(bitPattern: $0) }
         DispatchQueue.main.async {
-            guard let viewPtr = UnsafeMutableRawPointer(bitPattern: addr) else { return }
+            guard let viewPtr = UnsafeMutableRawPointer(bitPattern: addr) else {
+                let ctxPtr = ctxAddr.flatMap { UnsafeMutableRawPointer(bitPattern: $0) }
+                cleanupCallback?(ctxPtr)
+                return
+            }
             let ctxPtr = ctxAddr.flatMap { UnsafeMutableRawPointer(bitPattern: $0) }
             MainActor.assumeIsolated {
                 attachOnMain(
@@ -303,7 +346,8 @@ public func tempo_mac_attach_window(
                     isDark: isDark,
                     activeScreen: activeScreen,
                     ctx: ctxPtr,
-                    navCallback: navCallback
+                    navCallback: navCallback,
+                    cleanupCallback: cleanupCallback
                 )
             }
         }
@@ -327,6 +371,17 @@ public func tempo_mac_update_window(
             MainActor.assumeIsolated {
                 updateOnMain(nsViewPtr: viewPtr, isDark: isDark, activeScreen: activeScreen)
             }
+        }
+    }
+}
+
+@_cdecl("tempo_mac_haptic_alignment")
+public func tempo_mac_haptic_alignment() {
+    if Thread.isMainThread {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    } else {
+        DispatchQueue.main.async {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
     }
 }

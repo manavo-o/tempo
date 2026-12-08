@@ -88,6 +88,7 @@ pub struct Palette {
     pub learning: u32,
     pub due: u32,
     pub dark: bool,
+    pub high_contrast: bool,
 }
 impl Global for Palette {}
 
@@ -108,6 +109,7 @@ impl Palette {
         learning: 0xff3b30,
         due: 0x34c759,
         dark: false,
+        high_contrast: false,
     };
     const DARK: Self = Self {
         window: 0x1c1c1e,
@@ -125,6 +127,7 @@ impl Palette {
         learning: 0xff453a,
         due: 0x30d158,
         dark: true,
+        high_contrast: false,
     };
     const CONTRAST: Self = Self {
         window: 0xffffff,
@@ -142,31 +145,62 @@ impl Palette {
         learning: 0x8f0000,
         due: 0x194d00,
         dark: false,
+        high_contrast: true,
     };
 
-    /// Translucent window glass tint derived from `self.window` (pairs with `NSVisualEffectView`).
+    /// Translucent window glass tint derived from `self.window` (opaque in high-contrast mode).
     pub fn window_glass(self) -> Hsla {
-        with_alpha(self.window, if self.dark { 0.38 } else { 0.52 })
+        let alpha = if self.high_contrast {
+            1.0
+        } else if self.dark {
+            0.38
+        } else {
+            0.52
+        };
+        with_alpha(self.window, alpha)
     }
 
-    /// Translucent surface glass tint derived from `self.surface`.
+    /// Translucent surface glass tint derived from `self.surface` (opaque in high-contrast mode).
     pub fn surface_glass(self) -> Hsla {
-        with_alpha(self.surface, if self.dark { 0.76 } else { 0.82 })
+        let alpha = if self.high_contrast {
+            1.0
+        } else if self.dark {
+            0.76
+        } else {
+            0.82
+        };
+        with_alpha(self.surface, alpha)
     }
 
-    /// Translucent grouped card background.
+    /// Translucent grouped card background (opaque in high-contrast mode).
     pub fn card_bg(self) -> Hsla {
-        with_alpha(self.surface, if self.dark { 0.78 } else { 0.85 })
+        let alpha = if self.high_contrast {
+            1.0
+        } else if self.dark {
+            0.78
+        } else {
+            0.85
+        };
+        with_alpha(self.surface, alpha)
     }
 
-    /// Elevated control / popover background.
+    /// Elevated control / popover background (opaque in high-contrast mode).
     pub fn elevated_bg(self) -> Hsla {
-        with_alpha(self.alternate, if self.dark { 0.82 } else { 0.88 })
+        let alpha = if self.high_contrast {
+            1.0
+        } else if self.dark {
+            0.82
+        } else {
+            0.88
+        };
+        with_alpha(self.alternate, alpha)
     }
 
-    /// 1px specular hairline border (`rgba(255,255,255,0.12)` dark, `rgba(0,0,0,0.08)` light).
+    /// 1px specular hairline border (`rgba(255,255,255,0.12)` dark, `rgba(0,0,0,0.08)` light, solid border in high-contrast).
     pub fn hairline(self) -> Hsla {
-        if self.dark {
+        if self.high_contrast {
+            rgb(self.border).into()
+        } else if self.dark {
             rgba(0xffffff1f).into()
         } else {
             rgba(0x00000014).into()
@@ -175,7 +209,9 @@ impl Palette {
 
     /// Subtle 1px top inner highlight for glass cards and capsule controls.
     pub fn inner_highlight(self) -> Hsla {
-        if self.dark {
+        if self.high_contrast {
+            rgb(self.border).into()
+        } else if self.dark {
             rgba(0xffffff1a).into()
         } else {
             rgba(0xffffff99).into()
@@ -184,7 +220,9 @@ impl Palette {
 
     /// Capsule / pill resting background.
     pub fn pill_bg(self) -> Hsla {
-        if self.dark {
+        if self.high_contrast {
+            rgb(self.alternate).into()
+        } else if self.dark {
             rgba(0xffffff14).into()
         } else {
             rgba(0x0000000d).into()
@@ -193,16 +231,70 @@ impl Palette {
 
     /// Capsule / pill hover background.
     pub fn pill_hover(self) -> Hsla {
-        if self.dark {
+        if self.high_contrast {
+            rgb(self.hover).into()
+        } else if self.dark {
             rgba(0xffffff33).into()
         } else {
             rgba(0x00000024).into()
         }
     }
 
+    /// Active segmented pill fill.
+    #[allow(dead_code)]
+    pub fn pill_active(self) -> Hsla {
+        if self.high_contrast {
+            rgb(self.surface).into()
+        } else if self.dark {
+            rgba(0xffffff29).into()
+        } else {
+            rgba(0xffffffeb).into()
+        }
+    }
+
     /// Soft translucent accent tint for active selections and badges.
     pub fn accent_tint(self) -> Hsla {
-        with_alpha(self.accent, if self.dark { 0.22 } else { 0.14 })
+        with_alpha(
+            self.accent,
+            if self.high_contrast {
+                0.24
+            } else if self.dark {
+                0.22
+            } else {
+                0.14
+            },
+        )
+    }
+
+    /// Text selection highlight color derived from `self.accent`.
+    pub fn selection_bg(self) -> Hsla {
+        with_alpha(
+            self.accent,
+            if self.high_contrast {
+                0.28
+            } else if self.dark {
+                0.30
+            } else {
+                0.20
+            },
+        )
+    }
+
+    /// Backdrop scrim for modal sheets.
+    #[allow(dead_code)]
+    pub fn scrim(self) -> Hsla {
+        rgba(if self.dark { 0x00000073 } else { 0x00000040 }).into()
+    }
+
+    /// Extracts `(r, g, b)` bytes from `self.surface`.
+    pub fn surface_rgb(self) -> (u8, u8, u8) {
+        hex_to_rgb(self.surface)
+    }
+
+    /// Extracts `(r, g, b)` bytes from `self.window`.
+    #[allow(dead_code)]
+    pub fn window_rgb(self) -> (u8, u8, u8) {
+        hex_to_rgb(self.window)
     }
 
     pub fn green(self) -> Hsla {
@@ -262,6 +354,10 @@ fn with_alpha(hex: u32, alpha: f32) -> Hsla {
     color.into()
 }
 
+fn hex_to_rgb(hex: u32) -> (u8, u8, u8) {
+    (((hex >> 16) & 0xff) as u8, ((hex >> 8) & 0xff) as u8, (hex & 0xff) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +374,13 @@ mod tests {
         assert_eq!(Theme::Custom.apply(dir.path())?.accent, 0x174620);
         assert_eq!(Theme::load(dir.path()).0, Theme::Custom);
         Ok(())
+    }
+
+    #[test]
+    fn high_contrast_surfaces_are_opaque() {
+        assert_eq!(Palette::CONTRAST.window_glass().a, 1.0);
+        assert_eq!(Palette::CONTRAST.surface_glass().a, 1.0);
+        assert_eq!(Palette::CONTRAST.card_bg().a, 1.0);
+        assert_eq!(Palette::DARK.surface_rgb(), (0x2c, 0x2c, 0x2e));
     }
 }

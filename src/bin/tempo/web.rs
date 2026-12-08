@@ -6,6 +6,7 @@ use std::path::{Component, Path};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::theme::Palette;
 use anyhow::{Result, bail, ensure};
 use futures_channel::oneshot;
 use gpui::{App, Bounds, Pixels, Window};
@@ -20,14 +21,14 @@ const DOCUMENT_PATH: &str = "/.tempo-review-";
 const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
-struct CardPayload {
-    html_class: String,
-    body_class: String,
-    side: String,
-    css: String,
-    html: String,
-    dark: bool,
-    has_math: bool,
+pub struct CardPayload {
+    pub html_class: String,
+    pub body_class: String,
+    pub side: String,
+    pub css: String,
+    pub html: String,
+    pub dark: bool,
+    pub has_math: bool,
 }
 
 impl CardPayload {
@@ -47,33 +48,63 @@ impl CardPayload {
 #[derive(Clone)]
 struct Page {
     path: String,
-    html: Arc<[u8]>,
+    html: Option<Arc<[u8]>>,
     payload: CardPayload,
     media: Arc<Path>,
 }
 
 type Body = Cow<'static, [u8]>;
+type IpcWaker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 pub struct Surface {
     webview: Option<WebView>,
     current: Rc<RefCell<Option<Page>>>,
     ipc_messages: Rc<RefCell<Vec<String>>>,
+    ipc_waker: Rc<RefCell<Option<IpcWaker>>>,
+    surface_rgb: Option<(u8, u8, u8)>,
     revision: u64,
     loaded_revision: u64,
     shell_loaded: bool,
     bounds: Option<Bounds<Pixels>>,
+    last_logical_rect: Option<(f32, f32, f32, f32)>,
     pub error: Option<String>,
     visible: bool,
 }
 
 impl Surface {
+    /// Overrides the WebView background RGB used before CSS paints; defaults to `Palette::surface_rgb()`.
+    #[allow(dead_code)]
+    pub fn set_surface_rgb(&mut self, rgb: (u8, u8, u8)) {
+        self.surface_rgb = Some(rgb);
+    }
+
+    /// Registers a callback invoked immediately when the WebView posts an IPC message.
+    #[allow(dead_code)]
+    pub fn set_ipc_waker(&mut self, waker: impl Fn() + Send + Sync + 'static) {
+        self.ipc_waker.replace(Some(Arc::new(waker)));
+    }
+
     pub fn show(&mut self, document: String, media: Arc<Path>) {
         self.revision += 1;
         let payload = extract_card_payload(&document);
         let page = Page {
             path: format!("{DOCUMENT_PATH}{}", self.revision),
-            html: Arc::from(document.into_bytes()),
+            html: Some(Arc::from(document.into_bytes())),
+            payload,
+            media,
+        };
+        self.current.replace(Some(page));
+        self.error = None;
+    }
+
+    /// Updates the card directly from a pre-parsed `CardPayload`, avoiding HTML re-parsing.
+    #[allow(dead_code)]
+    pub fn show_payload(&mut self, payload: CardPayload, media: Arc<Path>) {
+        self.revision += 1;
+        let page = Page {
+            path: format!("{DOCUMENT_PATH}{}", self.revision),
+            html: None,
             payload,
             media,
         };
@@ -118,6 +149,7 @@ impl Surface {
         }
         self.visible = false;
         self.bounds = None;
+        self.last_logical_rect = None;
         true
     }
 
@@ -125,6 +157,7 @@ impl Surface {
         if !self.visible {
             self.webview = None;
             self.shell_loaded = false;
+            self.last_logical_rect = None;
         }
     }
 
@@ -139,25 +172,36 @@ impl Surface {
     }
 
     fn place_inner(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) -> Result<()> {
-        if self.visible && self.bounds == Some(bounds) && self.loaded_revision == self.revision {
+        let logical_rect = (
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        );
+        if self.visible
+            && (self.bounds == Some(bounds) || self.last_logical_rect == Some(logical_rect))
+            && self.loaded_revision == self.revision
+        {
             return Ok(());
         }
         let Some(page) = self.current.borrow().clone() else {
             return Ok(());
         };
         let rect = Rect {
-            position: LogicalPosition::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y))
-                .into(),
-            size: LogicalSize::new(f32::from(bounds.size.width), f32::from(bounds.size.height))
-                .into(),
+            position: LogicalPosition::new(logical_rect.0, logical_rect.1).into(),
+            size: LogicalSize::new(logical_rect.2, logical_rect.3).into(),
         };
-        let bg = if page.payload.dark {
-            (35, 35, 35, 255)
-        } else {
-            (255, 255, 255, 255)
-        };
+        let (r, g, b) = self
+            .surface_rgb
+            .or_else(|| cx.try_global::<Palette>().map(|p| p.surface_rgb()))
+            .unwrap_or(if page.payload.dark {
+                (44, 44, 46)
+            } else {
+                (255, 255, 255)
+            });
+        let bg = (r, g, b, 255);
         if let Some(webview) = &self.webview {
-            if self.bounds != Some(bounds) {
+            if self.bounds != Some(bounds) && self.last_logical_rect != Some(logical_rect) {
                 webview.set_bounds(rect)?;
             }
             if self.loaded_revision != self.revision {
@@ -178,6 +222,7 @@ impl Surface {
             let page_for_protocol = self.current.clone();
             let page_for_navigation = self.current.clone();
             let ipc_queue = self.ipc_messages.clone();
+            let ipc_waker = self.ipc_waker.clone();
             let executor = cx.background_executor().clone();
             let shell_url = format!("{ORIGIN}{SHELL_PATH}");
             let view = WebViewBuilder::new()
@@ -196,6 +241,9 @@ impl Surface {
                 })
                 .with_ipc_handler(move |req| {
                     ipc_queue.borrow_mut().push(req.into_body());
+                    if let Some(waker) = ipc_waker.borrow().as_ref() {
+                        waker();
+                    }
                 })
                 .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                 .with_asynchronous_custom_protocol(
@@ -217,6 +265,7 @@ impl Surface {
         self.loaded_revision = self.revision;
         self.visible = true;
         self.bounds = Some(bounds);
+        self.last_logical_rect = Some(logical_rect);
         Ok(())
     }
 }
@@ -287,6 +336,13 @@ fn shell_html(initial: Option<&CardPayload>) -> Vec<u8> {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
 <style>{base_css}</style>
 <style>
+@keyframes tempoFadeUp {{
+  from {{ opacity: 0; transform: translateY(6px); }}
+  to {{ opacity: 1; transform: translateY(0); }}
+}}
+#qa.tempo-enter {{
+  animation: tempoFadeUp 190ms cubic-bezier(0.20, 0.0, 0.0, 1.0) both;
+}}
 #image-occlusion-container {{ position:relative; display:inline-block; max-width:100%; }}
 #image-occlusion-container img {{ display:block; height:auto; max-height:calc(100vh - 144px); }}
 #image-occlusion-canvas {{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }}
@@ -321,7 +377,10 @@ window.__tempoUpdate = function(payload) {{
   if (cssEl) cssEl.textContent = payload.css || '';
   const qa = document.getElementById('qa');
   if (!qa) return;
+  qa.classList.remove('tempo-enter');
   qa.innerHTML = payload.html || '';
+  void qa.offsetWidth;
+  qa.classList.add('tempo-enter');
   qa.querySelectorAll('script').forEach(old => {{
     const next = document.createElement('script');
     for (const attr of old.attributes) next.setAttribute(attr.name, attr.value);
@@ -391,10 +450,13 @@ fn serve(page: Option<&Page>, request: &Request<Vec<u8>>) -> Response<Body> {
         return empty(StatusCode::NOT_FOUND);
     };
     if path == page.path {
+        let Some(html) = page.html.as_ref() else {
+            return empty(StatusCode::NOT_FOUND);
+        };
         let body = if request.method() == Method::HEAD {
             vec![]
         } else {
-            page.html.to_vec()
+            html.to_vec()
         };
         return Response::builder()
             .header(header::CACHE_CONTROL, "no-store")
