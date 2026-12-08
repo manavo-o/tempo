@@ -110,7 +110,13 @@ pub(super) fn parse_style(css: &str, current: &str, legacy: &str) -> Option<Nati
         return Some(NativeStyle::default());
     }
 
-    let stripped = strip_css_comments(css);
+    let stripped_owned;
+    let stripped = if css.contains("/*") {
+        stripped_owned = strip_css_comments(css);
+        stripped_owned.as_str()
+    } else {
+        css
+    };
     let mut style = NativeStyle::default();
     let mut multiplier = 1.5;
     let mut saw_rule = false;
@@ -515,7 +521,11 @@ fn append(
 ) {
     let start = face.text.len();
     if in_pre {
-        face.text.push_str(&decode_html_entities(html));
+        if html.contains('&') {
+            face.text.push_str(&decode_html_entities(html));
+        } else {
+            face.text.push_str(html);
+        }
     } else {
         for token in html.split_inclusive(|c: char| c.is_ascii_whitespace()) {
             let trimmed = token.trim_end_matches(|c: char| c.is_ascii_whitespace());
@@ -523,7 +533,11 @@ fn append(
                 if *pending_space && !face.text.is_empty() && !face.text.ends_with('\n') {
                     face.text.push(' ');
                 }
-                face.text.push_str(&decode_html_entities(trimmed));
+                if trimmed.contains('&') {
+                    face.text.push_str(&decode_html_entities(trimmed));
+                } else {
+                    face.text.push_str(trimmed);
+                }
             }
             if trimmed.len() != token.len() {
                 *pending_space = true;
