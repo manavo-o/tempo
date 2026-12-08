@@ -937,12 +937,12 @@ mod tests {
                 handle,
                 json!({
                     "op": "theme_apply",
-                    "theme": "Dark",
+                    "theme": "dark",
                     "folder": theme_dir.to_string_lossy()
                 }),
             )
         };
-        assert_eq!(applied["ok"]["theme"], "Dark");
+        assert_eq!(applied["ok"]["theme"], "dark");
         assert_eq!(applied["ok"]["palette"]["dark"], true);
 
         let loaded = unsafe {
@@ -954,7 +954,7 @@ mod tests {
                 }),
             )
         };
-        assert_eq!(loaded["ok"]["theme"], "Dark");
+        assert_eq!(loaded["ok"]["theme"], "dark");
 
         tempo_session_destroy(handle);
     }

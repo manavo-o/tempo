@@ -984,13 +984,20 @@ impl From<FfiDeckOptions> for DeckOptions {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct FfiFilteredSecondSearch {
+    pub search: String,
+    pub limit: u32,
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct FfiFilteredDeckConfig {
     pub name: String,
     pub search: String,
     pub limit: u32,
     pub order: i32,
     pub reschedule: bool,
-    pub second_search: Option<(String, u32, i32)>,
+    pub second_search: Option<FfiFilteredSecondSearch>,
 }
 
 impl From<FfiFilteredDeckConfig> for FilteredDeckConfig {
@@ -1001,7 +1008,7 @@ impl From<FfiFilteredDeckConfig> for FilteredDeckConfig {
             limit: c.limit,
             order: c.order,
             reschedule: c.reschedule,
-            second_search: c.second_search,
+            second_search: c.second_search.map(|s| (s.search, s.limit, s.order)),
         }
     }
 }
