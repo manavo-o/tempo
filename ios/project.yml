@@ -1,0 +1,65 @@
+name: Tempo
+options:
+  bundleIdPrefix: studio.temporeview
+  deploymentTarget:
+    iOS: "17.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Tempo:
+    type: application
+    platform: iOS
+    sources:
+      - path: Tempo
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: studio.temporeview.ios
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Tempo
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../src/ffi"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Vendor/$(PLATFORM_NAME)"
+        OTHER_LDFLAGS: "$(inherited) -ltempo_review -lresolv -lz -liconv -lc++"
+        ENABLE_BITCODE: NO
+        SUPPORTED_PLATFORMS: "iphonesimulator iphoneos"
+        SUPPORTS_MACCATALYST: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - sdk: SystemConfiguration.framework
+      - sdk: Security.framework
+      - sdk: AVFoundation.framework
+      - sdk: WebKit.framework
+
+  TempoTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: TempoTests
+    dependencies:
+      - target: Tempo
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../src/ffi"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Tempo.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Tempo"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  Tempo:
+    build:
+      targets:
+        Tempo: all
+        TempoTests: [test]
+    test:
+      targets:
+        - TempoTests

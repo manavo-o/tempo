@@ -3,3 +3,6 @@
 /.DS_Store
 
 /Tempo.app/
+/ios/Tempo.xcodeproj/
+/ios/Vendor/
+/ios/build/
