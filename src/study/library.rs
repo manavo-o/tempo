@@ -6,13 +6,21 @@ use std::time::Duration;
 use super::{StudySession, StudyView, save_sync_auth, sync_auth_path};
 use anki::decks::{DeckKind, FilteredSearchTerm};
 use anki::prelude::{CardId, DeckId, Note, NoteId, NotetypeId};
+use anki::scheduler::new::NewCardDueOrder;
 pub use anki::search::SortMode;
-use anki::services::{DeckConfigService, DecksService, MediaService, SchedulerService};
+use anki::services::{
+    CollectionService, DeckConfigService, DecksService, MediaService, SchedulerService, TagsService,
+};
 use anki_proto::deck_config::UpdateDeckConfigsMode;
 use anki_proto::decks::FilteredDeckForUpdate;
+use anki_proto::import_export::ExportAnkiPackageOptions;
 use anki_proto::media::{CheckMediaResponse, TrashMediaFilesRequest};
 use anki_proto::scheduler::bury_or_suspend_cards_request::Mode as BuryOrSuspendMode;
-use anki_proto::scheduler::{BuryOrSuspendCardsRequest, ComputeFsrsParamsRequest};
+use anki_proto::scheduler::custom_study_request::cram::CramKind;
+use anki_proto::scheduler::custom_study_request::{Cram, Value as CustomStudyValue};
+use anki_proto::scheduler::{
+    BuryOrSuspendCardsRequest, ComputeFsrsParamsRequest, CustomStudyRequest,
+};
 use anyhow::{Context, Result, ensure};
 
 static SYNC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -168,7 +176,7 @@ pub struct DeckPreset {
     pub use_count: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DeckOptions {
     pub preset_id: i64,
     pub preset_name: String,
@@ -177,8 +185,44 @@ pub struct DeckOptions {
     pub learn_steps: Vec<f32>,
     pub relearn_steps: Vec<f32>,
     pub fsrs_enabled: bool,
+    pub fsrs_reschedule: bool,
     pub desired_retention: f32,
     pub fsrs_params: Vec<f32>,
+    pub bury_new: bool,
+    pub bury_reviews: bool,
+    pub bury_interday: bool,
+    pub max_interval: u32,
+    pub starting_ease: f32,
+    pub leech_threshold: u32,
+    pub leech_action: i32,
+    pub new_gather_order: i32,
+    pub new_sort_order: i32,
+    pub review_sort_order: i32,
+    pub timer_limit: u32,
+    pub show_timer: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CustomStudyCramKind {
+    Due,
+    New,
+    Review,
+    All,
+}
+
+#[derive(Clone, Debug)]
+pub enum CustomStudyPreset {
+    IncreaseNewLimit(i32),
+    IncreaseReviewLimit(i32),
+    ReviewForgotten { days: u32 },
+    ReviewAhead { days: u32 },
+    PreviewNew { days: u32 },
+    StudyByTag {
+        kind: CustomStudyCramKind,
+        limit: u32,
+        include_tags: Vec<String>,
+        exclude_tags: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -209,11 +253,113 @@ pub struct StatsSummary {
     pub average_ease: f32,
     pub average_retrievability: f32,
     pub reviews_by_day: Vec<(i32, u32)>,
+    pub calendar: Vec<(i32, u32)>,
+    pub added_by_day: Vec<(i32, u32)>,
+    pub time_by_day: Vec<(i32, u32)>,
+    pub ease_counts: Vec<(u32, u32)>,
     pub intervals: Vec<(u32, u32)>,
     pub hourly_counts: Vec<(u32, u32)>,
     pub answer_buttons_learning: Vec<u32>,
     pub answer_buttons_young: Vec<u32>,
     pub answer_buttons_mature: Vec<u32>,
+}
+
+impl StatsSummary {
+    pub fn from_graphs(g: &anki_proto::stats::GraphsResponse, days: u32) -> Self {
+        let today = g.today.unwrap_or_default();
+        let counts = g
+            .card_counts
+            .and_then(|c| c.excluding_inactive)
+            .unwrap_or_default();
+        let tr = g
+            .true_retention
+            .and_then(|t| t.all_time)
+            .unwrap_or_default();
+        let mut reviews_by_day: Vec<(i32, u32)> = g
+            .reviews
+            .as_ref()
+            .map(|r| {
+                r.count
+                    .iter()
+                    .map(|(&d, v)| (d, v.learn + v.relearn + v.young + v.mature + v.filtered))
+                    .collect()
+            })
+            .unwrap_or_default();
+        reviews_by_day.sort_unstable_by_key(|(d, _)| *d);
+        let calendar = reviews_by_day.clone();
+        let mut time_by_day: Vec<(i32, u32)> = g
+            .reviews
+            .as_ref()
+            .map(|r| {
+                r.time
+                    .iter()
+                    .map(|(&d, v)| (d, v.learn + v.relearn + v.young + v.mature + v.filtered))
+                    .collect()
+            })
+            .unwrap_or_default();
+        time_by_day.sort_unstable_by_key(|(d, _)| *d);
+        let mut added_by_day: Vec<(i32, u32)> = g
+            .added
+            .as_ref()
+            .map(|a| a.added.iter().map(|(&d, &v)| (d, v)).collect())
+            .unwrap_or_default();
+        added_by_day.sort_unstable_by_key(|(d, _)| *d);
+        let mut ease_counts: Vec<(u32, u32)> = g
+            .eases
+            .as_ref()
+            .map(|e| e.eases.iter().map(|(&k, &v)| (k, v)).collect())
+            .unwrap_or_default();
+        ease_counts.sort_unstable_by_key(|(k, _)| *k);
+        let mut intervals: Vec<(u32, u32)> = g
+            .intervals
+            .as_ref()
+            .map(|i| i.intervals.iter().map(|(&k, &v)| (k, v)).collect())
+            .unwrap_or_default();
+        intervals.sort_unstable_by_key(|(i, _)| *i);
+        let hourly_counts: Vec<(u32, u32)> = g
+            .hours
+            .as_ref()
+            .map(|h| {
+                h.one_month
+                    .iter()
+                    .enumerate()
+                    .map(|(hr, v)| (hr as u32, v.total))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ab = g
+            .buttons
+            .as_ref()
+            .and_then(|b| b.one_month.clone())
+            .unwrap_or_default();
+        Self {
+            days,
+            studied_today_cards: today.answer_count,
+            studied_today_secs: today.answer_millis as f32 / 1000.0,
+            card_counts_new: counts.new_cards,
+            card_counts_learning: counts.learn + counts.relearn,
+            card_counts_young: counts.young,
+            card_counts_mature: counts.mature,
+            card_counts_suspended: counts.suspended,
+            card_counts_buried: counts.buried,
+            true_retention_young_passed: tr.young_passed,
+            true_retention_young_failed: tr.young_failed,
+            true_retention_mature_passed: tr.mature_passed,
+            true_retention_mature_failed: tr.mature_failed,
+            average_ease: g.eases.as_ref().map(|e| e.average).unwrap_or(0.0),
+            average_retrievability: g.retrievability.as_ref().map(|r| r.average).unwrap_or(0.0),
+            reviews_by_day,
+            calendar,
+            added_by_day,
+            time_by_day,
+            ease_counts,
+            intervals,
+            hourly_counts,
+            answer_buttons_learning: ab.learning,
+            answer_buttons_young: ab.young,
+            answer_buttons_mature: ab.mature,
+        }
+    }
 }
 
 impl StudySession {
@@ -283,7 +429,7 @@ impl StudySession {
             }
             _ => "Collection synced.".into(),
         };
-        self.browse_index = None;
+        self.invalidate_all_caches();
         self.image_cache.clear();
         let mut view = self.refresh()?;
         view.message = Some(message);
@@ -327,7 +473,7 @@ impl StudySession {
         } else {
             "Full sync completed.".into()
         };
-        self.browse_index = None;
+        self.invalidate_all_caches();
         self.image_cache.clear();
         let mut view = self.refresh()?;
         view.message = Some(message);
@@ -348,75 +494,33 @@ impl StudySession {
         days: u32,
     ) -> Result<anki_proto::stats::GraphsResponse> {
         use anki::services::StatsService;
-        Ok(self.col_mut().graphs(anki_proto::stats::GraphsRequest {
+        if let Some((cached_query, cached_days, cached_graphs)) = &self.last_stats
+            && cached_query == query
+            && *cached_days == days
+        {
+            return Ok(cached_graphs.clone());
+        }
+        let graphs = self.col_mut().graphs(anki_proto::stats::GraphsRequest {
             search: query.into(),
             days,
-        })?)
+        })?;
+        self.last_stats = Some((query.to_string(), days, graphs.clone()));
+        Ok(graphs)
     }
 
     pub fn stats_summary(&mut self, query: &str, days: u32) -> Result<StatsSummary> {
         let g = self.stats_with_days(query, days)?;
-        let today = g.today.unwrap_or_default();
-        let counts = g
-            .card_counts
-            .and_then(|c| c.excluding_inactive)
-            .unwrap_or_default();
-        let tr = g
-            .true_retention
-            .and_then(|t| t.all_time)
-            .unwrap_or_default();
-        let mut reviews_by_day: Vec<(i32, u32)> = g
-            .reviews
-            .map(|r| {
-                r.count
-                    .into_iter()
-                    .map(|(d, v)| (d, v.learn + v.relearn + v.young + v.mature + v.filtered))
-                    .collect()
-            })
-            .unwrap_or_default();
-        reviews_by_day.sort_unstable_by_key(|(d, _)| *d);
-        let mut intervals: Vec<(u32, u32)> = g
-            .intervals
-            .map(|i| i.intervals.into_iter().collect())
-            .unwrap_or_default();
-        intervals.sort_unstable_by_key(|(i, _)| *i);
-        let hourly_counts: Vec<(u32, u32)> = g
-            .hours
-            .map(|h| {
-                h.one_month
-                    .into_iter()
-                    .enumerate()
-                    .map(|(hr, v)| (hr as u32, v.total))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let ab = g
-            .buttons
-            .and_then(|b| b.one_month)
-            .unwrap_or_default();
-        Ok(StatsSummary {
-            days,
-            studied_today_cards: today.answer_count,
-            studied_today_secs: today.answer_millis as f32 / 1000.0,
-            card_counts_new: counts.new_cards,
-            card_counts_learning: counts.learn + counts.relearn,
-            card_counts_young: counts.young,
-            card_counts_mature: counts.mature,
-            card_counts_suspended: counts.suspended,
-            card_counts_buried: counts.buried,
-            true_retention_young_passed: tr.young_passed,
-            true_retention_young_failed: tr.young_failed,
-            true_retention_mature_passed: tr.mature_passed,
-            true_retention_mature_failed: tr.mature_failed,
-            average_ease: g.eases.map(|e| e.average).unwrap_or(0.0),
-            average_retrievability: g.retrievability.map(|r| r.average).unwrap_or(0.0),
-            reviews_by_day,
-            intervals,
-            hourly_counts,
-            answer_buttons_learning: ab.learning,
-            answer_buttons_young: ab.young,
-            answer_buttons_mature: ab.mature,
-        })
+        Ok(StatsSummary::from_graphs(&g, days))
+    }
+
+    pub fn stats_and_summary(
+        &mut self,
+        query: &str,
+        days: u32,
+    ) -> Result<(anki_proto::stats::GraphsResponse, StatsSummary)> {
+        let g = self.stats_with_days(query, days)?;
+        let summary = StatsSummary::from_graphs(&g, days);
+        Ok((g, summary))
     }
 
     pub fn browse(
@@ -456,12 +560,15 @@ impl StudySession {
             });
         }
 
-        let deck_names: HashMap<i64, String> = self
-            .col()
-            .get_all_deck_names(false)?
-            .into_iter()
-            .map(|(id, name)| (id.0, name))
-            .collect();
+        if mode == BrowseMode::Cards && self.deck_names.is_none() {
+            let names: HashMap<i64, String> = self
+                .col()
+                .get_all_deck_names(false)?
+                .into_iter()
+                .map(|(id, name)| (id.0, name))
+                .collect();
+            self.deck_names = Some(names);
+        }
 
         let index = self
             .browse_index
@@ -470,6 +577,10 @@ impl StudySession {
         let mut rows = Vec::with_capacity(BrowsePage::SIZE);
         let (total, offset) = match &index.ids {
             BrowseIds::Cards(ids) => {
+                let deck_names = self
+                    .deck_names
+                    .as_ref()
+                    .expect("deck names cache was populated");
                 let offset = page_offset(requested_offset, ids.len());
                 let page_ids: Vec<i64> = ids
                     .iter()
@@ -600,7 +711,7 @@ impl StudySession {
         let out = self
             .col_mut()
             .bury_or_suspend_cards(&cids, BuryOrSuspendMode::BuryUser)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Buried {} card(s).", out.output));
         Ok(view)
@@ -615,7 +726,7 @@ impl StudySession {
                 mode: anki_proto::scheduler::bury_or_suspend_cards_request::Mode::BuryUser as i32,
             },
         )?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Buried {} card(s).", out.count));
         Ok(view)
@@ -626,7 +737,7 @@ impl StudySession {
         let out = self
             .col_mut()
             .bury_or_suspend_cards(&cids, BuryOrSuspendMode::Suspend)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Suspended {} card(s).", out.output));
         Ok(view)
@@ -641,7 +752,7 @@ impl StudySession {
                 mode: anki_proto::scheduler::bury_or_suspend_cards_request::Mode::Suspend as i32,
             },
         )?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Suspended {} card(s).", out.count));
         Ok(view)
@@ -650,7 +761,7 @@ impl StudySession {
     pub fn unsuspend_cards(&mut self, card_ids: &[i64]) -> Result<StudyView> {
         let cids: Vec<CardId> = card_ids.iter().copied().map(CardId).collect();
         let _ = self.col_mut().unbury_or_unsuspend_cards(&cids)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some("Cards unsuspended / unburied.".into());
         Ok(view)
@@ -660,7 +771,7 @@ impl StudySession {
         ensure!(flag <= 7, "Flag must be between 0 and 7.");
         let cids: Vec<CardId> = card_ids.iter().copied().map(CardId).collect();
         let out = self.col_mut().set_card_flag(&cids, flag)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(false)?;
         view.message = Some(format!("Updated flag on {} card(s).", out.output));
         Ok(view)
@@ -690,7 +801,7 @@ impl StudySession {
             let _ = self.col_mut().update_note(&mut note)?;
             modified += 1;
         }
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(false)?;
         view.message = Some(if all_marked {
             format!("Unmarked {modified} note(s).")
@@ -703,7 +814,7 @@ impl StudySession {
     pub fn remove_notes(&mut self, note_ids: &[i64]) -> Result<StudyView> {
         let nids: Vec<NoteId> = note_ids.iter().copied().map(NoteId).collect();
         let out = self.col_mut().remove_notes(&nids)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Deleted {} note(s).", out.output));
         Ok(view)
@@ -712,7 +823,7 @@ impl StudySession {
     pub fn set_deck(&mut self, card_ids: &[i64], deck_id: i64) -> Result<StudyView> {
         let cids: Vec<CardId> = card_ids.iter().copied().map(CardId).collect();
         let out = self.col_mut().set_deck(&cids, DeckId(deck_id))?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Moved {} card(s).", out.output));
         Ok(view)
@@ -732,7 +843,7 @@ impl StudySession {
             reset_counts,
             None,
         )?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some("Cards reset to new.".into());
         Ok(view)
@@ -741,7 +852,7 @@ impl StudySession {
     pub fn set_due_date(&mut self, card_ids: &[i64], days: &str) -> Result<StudyView> {
         let cids: Vec<CardId> = card_ids.iter().copied().map(CardId).collect();
         let _ = self.col_mut().set_due_date(&cids, days, None)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.view(true)?;
         view.message = Some(format!("Set due date to {days}."));
         Ok(view)
@@ -844,7 +955,7 @@ impl StudySession {
         let mut note = Note::new(&model);
         set_fields(&mut note, fields, tags)?;
         let added = self.col_mut().add_note(&mut note, deck.id)?.output;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.refresh()?;
         view.message = Some(format!("Note added · {added} cards"));
         Ok(view)
@@ -880,7 +991,7 @@ impl StudySession {
         );
         set_fields(&mut note, fields, tags)?;
         let _ = self.col_mut().update_note(&mut note)?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.refresh()?;
         view.message = Some("Note saved".into());
         Ok(view)
@@ -890,14 +1001,14 @@ impl StudySession {
         let name = name.trim();
         ensure!(!name.is_empty(), "Enter a deck name.");
         self.col_mut().get_or_create_normal_deck(name)?;
-        self.browse_index = None;
+        self.invalidate_all_caches();
         self.refresh()
     }
 
     pub fn rename_deck(&mut self, id: i64, name: &str) -> Result<StudyView> {
         ensure!(!name.trim().is_empty(), "Enter a deck name.");
         let _ = self.col_mut().rename_deck(DeckId(id), name.trim())?;
-        self.browse_index = None;
+        self.invalidate_all_caches();
         self.refresh()
     }
 
@@ -905,7 +1016,7 @@ impl StudySession {
         let out = self
             .col_mut()
             .remove_decks_and_child_decks(&[DeckId(id)])?;
-        self.browse_index = None;
+        self.invalidate_all_caches();
         let mut view = self.refresh()?;
         view.message = Some(format!("Deleted {} deck(s).", out.output));
         Ok(view)
@@ -959,8 +1070,21 @@ impl StudySession {
             learn_steps: inner.learn_steps,
             relearn_steps: inner.relearn_steps,
             fsrs_enabled: state.fsrs,
+            fsrs_reschedule: false,
             desired_retention: inner.desired_retention,
             fsrs_params: inner.fsrs_params_6,
+            bury_new: inner.bury_new,
+            bury_reviews: inner.bury_reviews,
+            bury_interday: inner.bury_interday_learning,
+            max_interval: inner.maximum_review_interval,
+            starting_ease: inner.initial_ease,
+            leech_threshold: inner.leech_threshold,
+            leech_action: inner.leech_action,
+            new_gather_order: inner.new_card_gather_priority,
+            new_sort_order: inner.new_card_sort_order,
+            review_sort_order: inner.review_order,
+            timer_limit: inner.cap_answer_time_to_secs,
+            show_timer: inner.show_timer,
         })
     }
 
@@ -986,6 +1110,18 @@ impl StudySession {
                 if !options.fsrs_params.is_empty() {
                     conv.inner.fsrs_params_6 = options.fsrs_params.clone();
                 }
+                conv.inner.bury_new = options.bury_new;
+                conv.inner.bury_reviews = options.bury_reviews;
+                conv.inner.bury_interday_learning = options.bury_interday;
+                conv.inner.maximum_review_interval = options.max_interval;
+                conv.inner.initial_ease = options.starting_ease;
+                conv.inner.leech_threshold = options.leech_threshold;
+                conv.inner.leech_action = options.leech_action;
+                conv.inner.new_card_gather_priority = options.new_gather_order;
+                conv.inner.new_card_sort_order = options.new_sort_order;
+                conv.inner.review_order = options.review_sort_order;
+                conv.inner.cap_answer_time_to_secs = options.timer_limit;
+                conv.inner.show_timer = options.show_timer;
                 target_config = Some(conv);
                 break;
             }
@@ -1003,9 +1139,10 @@ impl StudySession {
                 new_cards_ignore_review_limit: state.new_cards_ignore_review_limit,
                 apply_all_parent_limits: state.apply_all_parent_limits,
                 fsrs: options.fsrs_enabled,
-                fsrs_reschedule: false,
+                fsrs_reschedule: options.fsrs_reschedule,
                 fsrs_health_check: state.fsrs_health_check,
             })?;
+        self.invalidate_study_caches();
         self.refresh()
     }
 
@@ -1155,7 +1292,7 @@ impl StudySession {
         )?;
         apply_filtered_config(&mut filtered, name, cfg);
         let out = DecksService::add_or_update_filtered_deck(self.col_mut(), filtered)?;
-        self.browse_index = None;
+        self.invalidate_all_caches();
         let view = self.refresh()?;
         Ok((out.id, view))
     }
@@ -1173,13 +1310,13 @@ impl StudySession {
         )?;
         apply_filtered_config(&mut filtered, name, cfg);
         let _ = DecksService::add_or_update_filtered_deck(self.col_mut(), filtered)?;
-        self.browse_index = None;
+        self.invalidate_all_caches();
         self.refresh()
     }
 
     pub fn rebuild_filtered_deck(&mut self, deck_id: i64) -> Result<StudyView> {
         let out = self.col_mut().rebuild_filtered_deck(DeckId(deck_id))?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.refresh()?;
         view.message = Some(format!("Rebuilt filtered deck · {} card(s).", out.output));
         Ok(view)
@@ -1187,10 +1324,192 @@ impl StudySession {
 
     pub fn empty_filtered_deck(&mut self, deck_id: i64) -> Result<StudyView> {
         let _ = self.col_mut().empty_filtered_deck(DeckId(deck_id))?;
-        self.browse_index = None;
+        self.invalidate_study_caches();
         let mut view = self.refresh()?;
         view.message = Some("Emptied filtered deck.".into());
         Ok(view)
+    }
+
+    pub fn custom_study(&mut self, deck_id: i64, preset: CustomStudyPreset) -> Result<StudyView> {
+        let value = match preset {
+            CustomStudyPreset::IncreaseNewLimit(delta) => CustomStudyValue::NewLimitDelta(delta),
+            CustomStudyPreset::IncreaseReviewLimit(delta) => {
+                CustomStudyValue::ReviewLimitDelta(delta)
+            }
+            CustomStudyPreset::ReviewForgotten { days } => CustomStudyValue::ForgotDays(days),
+            CustomStudyPreset::ReviewAhead { days } => CustomStudyValue::ReviewAheadDays(days),
+            CustomStudyPreset::PreviewNew { days } => CustomStudyValue::PreviewDays(days),
+            CustomStudyPreset::StudyByTag {
+                kind,
+                limit,
+                include_tags,
+                exclude_tags,
+            } => CustomStudyValue::Cram(Cram {
+                kind: match kind {
+                    CustomStudyCramKind::Due => CramKind::Due as i32,
+                    CustomStudyCramKind::New => CramKind::New as i32,
+                    CustomStudyCramKind::Review => CramKind::Review as i32,
+                    CustomStudyCramKind::All => CramKind::All as i32,
+                },
+                card_limit: limit,
+                tags_to_include: include_tags,
+                tags_to_exclude: exclude_tags,
+            }),
+        };
+        let _ = SchedulerService::custom_study(
+            self.col_mut(),
+            CustomStudyRequest {
+                deck_id,
+                value: Some(value),
+            },
+        )?;
+        self.invalidate_all_caches();
+        let mut view = self.refresh()?;
+        view.message = Some("Custom study session ready.".into());
+        Ok(view)
+    }
+
+    pub fn add_tags(&mut self, note_ids: &[i64], tags: &str) -> Result<StudyView> {
+        let nids: Vec<NoteId> = note_ids.iter().copied().map(NoteId).collect();
+        let out = self.col_mut().add_tags_to_notes(&nids, tags)?;
+        self.invalidate_study_caches();
+        let mut view = self.view(false)?;
+        view.message = Some(format!("Added tags to {} note(s).", out.output));
+        Ok(view)
+    }
+
+    pub fn remove_tags(&mut self, note_ids: &[i64], tags: &str) -> Result<StudyView> {
+        let nids: Vec<NoteId> = note_ids.iter().copied().map(NoteId).collect();
+        let out = self.col_mut().remove_tags_from_notes(&nids, tags)?;
+        self.invalidate_study_caches();
+        let mut view = self.view(false)?;
+        view.message = Some(format!("Removed tags from {} note(s).", out.output));
+        Ok(view)
+    }
+
+    pub fn reposition_cards(
+        &mut self,
+        card_ids: &[i64],
+        start: u32,
+        step: u32,
+        random: bool,
+        shift: bool,
+    ) -> Result<StudyView> {
+        let cids: Vec<CardId> = card_ids.iter().copied().map(CardId).collect();
+        let order = if random {
+            NewCardDueOrder::Random
+        } else {
+            NewCardDueOrder::Preserve
+        };
+        let out = self.col_mut().sort_cards(&cids, start, step, order, shift)?;
+        self.invalidate_study_caches();
+        let mut view = self.view(false)?;
+        view.message = Some(format!("Repositioned {} card(s).", out.output));
+        Ok(view)
+    }
+
+    pub fn find_and_replace(
+        &mut self,
+        note_ids: &[i64],
+        search: &str,
+        replace: &str,
+        field_name: Option<String>,
+    ) -> Result<StudyView> {
+        let nids: Vec<NoteId> = note_ids.iter().copied().map(NoteId).collect();
+        let out = self
+            .col_mut()
+            .find_and_replace(nids, search, replace, field_name)?;
+        self.invalidate_study_caches();
+        let mut view = self.view(false)?;
+        view.message = Some(format!("Updated {} note(s).", out.output));
+        Ok(view)
+    }
+
+    pub fn change_notetype_bulk(
+        &mut self,
+        note_ids: &[i64],
+        target_notetype_id: i64,
+    ) -> Result<StudyView> {
+        let mut by_nt: HashMap<NotetypeId, Vec<NoteId>> = HashMap::new();
+        for &nid in note_ids {
+            if let Some(note) = self.col().storage.get_note(NoteId(nid))?
+                && note.notetype_id.0 != target_notetype_id
+            {
+                by_nt.entry(note.notetype_id).or_default().push(note.id);
+            }
+        }
+        let mut changed = 0usize;
+        for (old_nt, nids) in by_nt {
+            let mut info = self
+                .col_mut()
+                .notetype_change_info(old_nt, NotetypeId(target_notetype_id))?;
+            changed += nids.len();
+            info.input.note_ids = nids;
+            let _ = self.col_mut().change_notetype_of_notes(info.input)?;
+        }
+        self.invalidate_study_caches();
+        let mut view = self.view(true)?;
+        view.message = Some(format!("Changed note type on {changed} note(s)."));
+        Ok(view)
+    }
+
+    pub fn all_tags(&mut self) -> Result<Vec<String>> {
+        let resp = TagsService::all_tags(self.col_mut())?;
+        Ok(resp.vals)
+    }
+
+    pub fn export_selected_apkg(
+        &mut self,
+        path: &Path,
+        card_ids: &[i64],
+        with_scheduling: bool,
+        with_media: bool,
+        with_deck_configs: bool,
+    ) -> Result<()> {
+        ensure!(!card_ids.is_empty(), "Select at least one card to export.");
+        ensure!(
+            super::extension_is(path, "apkg"),
+            "Choose an .apkg destination."
+        );
+        let ids_csv: String = card_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = format!("cid:{ids_csv}");
+        self.col_mut().export_apkg(
+            path,
+            ExportAnkiPackageOptions {
+                with_media,
+                with_scheduling,
+                with_deck_configs,
+                legacy: false,
+            },
+            &query,
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub fn check_database(&mut self) -> Result<Vec<String>> {
+        let resp = CollectionService::check_database(self.col_mut())?;
+        self.invalidate_all_caches();
+        Ok(resp.problems)
+    }
+
+    pub fn create_backup(&mut self, backup_folder: &Path, force: bool) -> Result<bool> {
+        std::fs::create_dir_all(backup_folder)?;
+        if let Some(handle) = self
+            .col_mut()
+            .maybe_backup(backup_folder.to_path_buf(), force)?
+        {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Backup thread panicked"))??;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn add_media_file(&mut self, path: &Path) -> Result<String> {

@@ -1,7 +1,8 @@
 mod library;
 pub use library::{
-    BrowseCardState, BrowseMode, BrowsePage, BrowseRow, CardInfo, CardRevlogEntry, DeckOptions,
-    DeckPreset, FilteredDeckConfig, NoteDraft, NoteTypeChoice, SortMode, StatsSummary,
+    BrowseCardState, BrowseMode, BrowsePage, BrowseRow, CardInfo, CardRevlogEntry,
+    CustomStudyCramKind, CustomStudyPreset, DeckOptions, DeckPreset, FilteredDeckConfig, NoteDraft,
+    NoteTypeChoice, SortMode, StatsSummary,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anki::collection::{Collection, CollectionBuilder};
 use anki::notes::Note;
 use anki::ops::Op;
-use anki::prelude::{CardId, DeckId, NoteId, TimestampMillis, TimestampSecs};
+use anki::prelude::{CardId, DeckId, TimestampMillis, TimestampSecs};
 pub use anki::scheduler::answering::Rating;
 use anki::scheduler::{answering::CardAnswer, states::SchedulingStates};
 use anki::services::CardRenderingService;
@@ -93,6 +94,20 @@ struct Pending {
     typing: Option<Typing>,
 }
 
+struct NextQueued {
+    card: anki::card::Card,
+    states: SchedulingStates,
+    deck: String,
+}
+
+struct PrefetchedCard {
+    id: CardId,
+    card: ReviewCard,
+    typing: Option<Typing>,
+}
+
+const MAX_IMAGE_CACHE_ENTRIES: usize = 2048;
+
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 /// Confine this object to one worker or actor. The view can cross threads.
@@ -103,9 +118,13 @@ pub struct StudySession {
     media_db: PathBuf,
     decks: Arc<[Deck]>,
     pending: Option<Pending>,
+    next_queued: Option<NextQueued>,
+    prefetched: Option<PrefetchedCard>,
     completed: usize,
     day: Option<u32>,
     browse_index: Option<library::BrowseIndex>,
+    deck_names: Option<HashMap<i64, String>>,
+    last_stats: Option<(String, u32, anki_proto::stats::GraphsResponse)>,
     sync_auth: Option<anki::sync::login::SyncAuth>,
     image_cache: HashMap<PathBuf, bool>,
 }
@@ -167,9 +186,13 @@ impl StudySession {
             media_db,
             decks: Arc::from([]),
             pending: None,
+            next_queued: None,
+            prefetched: None,
             completed: 0,
             day: None,
             browse_index: None,
+            deck_names: None,
+            last_stats: None,
             sync_auth,
             image_cache: HashMap::new(),
         })
@@ -225,6 +248,31 @@ impl StudySession {
         &self.path
     }
 
+    pub(crate) fn invalidate_study_caches(&mut self) {
+        self.browse_index = None;
+        self.last_stats = None;
+        self.next_queued = None;
+        self.prefetched = None;
+    }
+
+    pub(crate) fn invalidate_all_caches(&mut self) {
+        self.invalidate_study_caches();
+        self.deck_names = None;
+    }
+
+    pub fn prefetch_next(&mut self) {
+        if self.prefetched.is_some() {
+            return;
+        }
+        let Some(next) = self.next_queued.take() else {
+            return;
+        };
+        let id = next.card.id();
+        if let Ok((card, typing)) = self.prepare_card(next.card, &next.states, next.deck) {
+            self.prefetched = Some(PrefetchedCard { id, card, typing });
+        }
+    }
+
     pub fn refresh(&mut self) -> Result<StudyView> {
         self.view(true)
     }
@@ -238,6 +286,8 @@ impl StudySession {
         if id != self.col_mut().get_current_deck()?.id {
             let _ = self.col_mut().set_current_deck(id)?;
             self.completed = 0;
+            self.next_queued = None;
+            self.prefetched = None;
         }
         self.view(true)
     }
@@ -271,6 +321,7 @@ impl StudySession {
         };
         let _ = self.col_mut().answer_card(&mut answer)?;
         self.pending = None;
+        self.last_stats = None;
         self.completed += 1;
         self.view(false)
     }
@@ -307,7 +358,7 @@ impl StudySession {
         if is_answer {
             self.completed = self.completed.saturating_sub(1);
         }
-        self.browse_index = None;
+        self.invalidate_all_caches();
         let mut view = self.view(!is_answer)?;
         view.message = Some(format!("Undid {}", op.describe(self.col().tr())));
         Ok(view)
@@ -321,7 +372,7 @@ impl StudySession {
         if is_answer {
             self.completed += 1;
         }
-        self.browse_index = None;
+        self.invalidate_all_caches();
         let mut view = self.view(!is_answer)?;
         view.message = Some(format!("Redid {}", op.describe(self.col().tr())));
         Ok(view)
@@ -379,7 +430,7 @@ impl StudySession {
             )?
             .output;
         self.pending = None;
-        self.browse_index = None;
+        self.invalidate_all_caches();
         self.image_cache.clear();
 
         let mut view = self.refresh()?;
@@ -401,6 +452,8 @@ impl StudySession {
 
     fn view(&mut self, reload_decks: bool) -> Result<StudyView> {
         self.pending = None;
+        self.next_queued = None;
+        let prefetched = self.prefetched.take();
         let day = self.col_mut().timing_today()?.days_elapsed;
         let new_day = self.day.replace(day) != Some(day);
         if new_day {
@@ -408,7 +461,7 @@ impl StudySession {
         }
 
         let current = self.col_mut().get_current_deck()?;
-        let queue = self.col_mut().get_queued_cards(1, false)?;
+        let queue = self.col_mut().get_queued_cards(2, false)?;
         let counts = Counts {
             new: queue.new_count,
             learning: queue.learning_count,
@@ -425,18 +478,34 @@ impl StudySession {
 
         let mut card = None;
         let mut card_error = None;
-        if let Some(queued) = queue.cards.into_iter().next() {
-            match self.prepare_card(
-                queued.card.id(),
-                queued.card.note_id(),
-                queued.card.template_idx(),
-                &queued.states,
-                queued.context.deck_name,
-            ) {
+        let mut cards_iter = queue.cards.into_iter();
+        if let Some(queued) = cards_iter.next() {
+            let queued_id = queued.card.id();
+            let prepared_res = match prefetched {
+                Some(mut hit) if hit.id == queued_id => {
+                    match self.col_mut().describe_next_states(&queued.states) {
+                        Ok(desc) => match desc.try_into().ok() {
+                            Some(intervals) => {
+                                hit.card.intervals = intervals;
+                                hit.card.deck = queued.context.deck_name;
+                                Ok((hit.card, hit.typing))
+                            }
+                            None => self.prepare_card(
+                                queued.card,
+                                &queued.states,
+                                queued.context.deck_name,
+                            ),
+                        },
+                        Err(e) => Err(e.into()),
+                    }
+                }
+                _ => self.prepare_card(queued.card, &queued.states, queued.context.deck_name),
+            };
+            match prepared_res {
                 Ok((prepared, typing)) => {
                     self.pending = Some(Pending {
                         ticket: prepared.ticket,
-                        id: queued.card.id(),
+                        id: queued_id,
                         states: queued.states,
                         typing,
                     });
@@ -444,6 +513,13 @@ impl StudySession {
                 }
                 Err(error) => card_error = Some(format!("{error:#}")),
             }
+        }
+        if let Some(second) = cards_iter.next() {
+            self.next_queued = Some(NextQueued {
+                card: second.card,
+                states: second.states,
+                deck: second.context.deck_name,
+            });
         }
 
         let undo_status = self.col().undo_status();
@@ -472,21 +548,40 @@ impl StudySession {
 
     fn prepare_card(
         &mut self,
-        id: CardId,
-        note: NoteId,
-        template: u16,
+        card: anki::card::Card,
         states: &SchedulingStates,
         deck: String,
     ) -> Result<(ReviewCard, Option<Typing>)> {
+        let id = card.id();
+        let note_id = card.note_id();
+        let template_idx = card.template_idx();
         let intervals = self
             .col_mut()
             .describe_next_states(states)?
             .try_into()
             .ok()
             .context("Anki returned an unexpected set of answer intervals.")?;
-        let rendered = self.col_mut().render_existing_card(id, false, false)?;
+        let note = self
+            .col()
+            .storage
+            .get_note(note_id)?
+            .context("Missing note")?;
+        let notetype = self
+            .col_mut()
+            .get_notetype(note.notetype_id)?
+            .context("Missing note type")?;
+        let template = match notetype.config.kind() {
+            anki_proto::notetypes::notetype::config::Kind::Normal => {
+                notetype.templates.get(template_idx as usize)
+            }
+            anki_proto::notetypes::notetype::config::Kind::Cloze => notetype.templates.first(),
+        }
+        .context("Missing template")?;
+        let rendered = self
+            .col_mut()
+            .render_card(&note, &card, &notetype, template, false, false)?;
         let typing = match type_field(&rendered.question()) {
-            Some(pattern) => self.typing(note, template, pattern)?,
+            Some(pattern) => self.typing(&note, &notetype, template_idx, pattern)?,
             None => None,
         };
         let mut presentation = classify(
@@ -494,11 +589,11 @@ impl StudySession {
             &rendered.answer(),
             &rendered.css,
             rendered.latex_svg,
-            u32::from(template) + 1,
+            u32::from(template_idx) + 1,
             self.col().tr(),
         );
-        if let Presentation::Native(card) = &presentation {
-            let image_names: Vec<PathBuf> = [&card.front, &card.back]
+        if let Presentation::Native(native_card) = &presentation {
+            let image_names: Vec<PathBuf> = [&native_card.front, &native_card.back]
                 .into_iter()
                 .filter_map(|face| face.image.as_ref())
                 .map(|name| self.media.join(name))
@@ -512,33 +607,22 @@ impl StudySession {
                     &rendered.answer(),
                     &rendered.css,
                     rendered.latex_svg,
-                    u32::from(template) + 1,
+                    u32::from(template_idx) + 1,
                     self.col().tr(),
                 );
             }
         }
-        if let Presentation::Web(card) = &mut presentation {
-            card.has_typing = typing.is_some();
+        if let Presentation::Web(web) = &mut presentation {
+            web.has_typing = typing.is_some();
         }
-        let flag: u8 = self
-            .col()
-            .storage
-            .db()
-            .query_row("SELECT flags FROM cards WHERE id = ?1", [id.0], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map(|f| (f & 7) as u8)
-            .unwrap_or(0);
-        let marked = self
-            .col()
-            .storage
-            .get_note(note)?
-            .is_some_and(|n| n.tags.iter().any(|t| t.eq_ignore_ascii_case("marked")));
+        let marked = note.tags.iter().any(|t| t.eq_ignore_ascii_case("marked"));
+        let proto_card: anki_proto::cards::Card = card.into();
+        let flag = (proto_card.flags & 7) as u8;
         Ok((
             ReviewCard {
                 ticket: NEXT_TICKET.fetch_add(1, Ordering::Relaxed),
                 card_id: id.0,
-                note_id: note.0,
+                note_id: note_id.0,
                 flag,
                 marked,
                 deck,
@@ -553,21 +637,21 @@ impl StudySession {
         if let Some(&cached) = self.image_cache.get(path) {
             return cached;
         }
+        if self.image_cache.len() >= MAX_IMAGE_CACHE_ENTRIES {
+            self.image_cache.clear();
+        }
         let fits = native_raster_fits(path);
         self.image_cache.insert(path.to_path_buf(), fits);
         fits
     }
 
-    fn typing(&mut self, id: NoteId, template: u16, pattern: &str) -> Result<Option<Typing>> {
-        let note = self
-            .col()
-            .storage
-            .get_note(id)?
-            .context("Missing note for typed answer")?;
-        let notetype = self
-            .col_mut()
-            .get_notetype(note.notetype_id)?
-            .context("Missing note type")?;
+    fn typing(
+        &mut self,
+        note: &Note,
+        notetype: &anki::notetype::Notetype,
+        template: u16,
+        pattern: &str,
+    ) -> Result<Option<Typing>> {
         let (modifiers, name) = pattern.rsplit_once(':').unwrap_or(("", pattern));
         let Some(index) = notetype.fields.iter().position(|field| field.name == name) else {
             return Ok(None);
@@ -1268,6 +1352,126 @@ mod tests {
         assert!(reopened.is_signed_in());
         reopened.logout_sync()?;
         assert!(!reopened.is_signed_in());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_study_deck_options_bulk_browse_maintenance_and_prefetch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("parity.anki2");
+        let mut session = StudySession::open(&path, true, false)?;
+        let deck_id = session
+            .create_deck("Parity")?
+            .decks
+            .iter()
+            .find(|d| d.name == "Parity")
+            .unwrap()
+            .id;
+        let models = session.note_types()?;
+        let basic = models.iter().find(|m| m.name == "Basic").unwrap().clone();
+        let reversed = models
+            .iter()
+            .find(|m| m.name == "Basic (and reversed card)")
+            .unwrap()
+            .clone();
+
+        for i in 0..3 {
+            let _ = session.create_note(
+                deck_id,
+                basic.id,
+                vec![format!("Front {i}"), format!("Back {i}")],
+                "alpha".into(),
+            )?;
+        }
+
+        // Prefetch next card and verify advancing to it works seamlessly
+        let first_view = session.select(deck_id)?;
+        let first_card = first_view.card.unwrap();
+        session.prefetch_next();
+        assert!(session.prefetched.is_some());
+        let second_view = session.grade(first_card.ticket, Rating::Good, 1000)?;
+        let second_card = second_view.card.unwrap();
+        assert_ne!(second_card.card_id, first_card.card_id);
+
+        // Expanded DeckOptions round-trip
+        let mut opts = session.get_deck_config(deck_id)?;
+        opts.bury_new = true;
+        opts.bury_reviews = true;
+        opts.bury_interday = true;
+        opts.max_interval = 3650;
+        opts.starting_ease = 2.6;
+        opts.leech_threshold = 6;
+        opts.leech_action = 1;
+        opts.new_gather_order = 1;
+        opts.new_sort_order = 1;
+        opts.review_sort_order = 2;
+        opts.timer_limit = 90;
+        opts.show_timer = true;
+        opts.fsrs_reschedule = false;
+        let _ = session.update_deck_config(deck_id, opts)?;
+        let reloaded = session.get_deck_config(deck_id)?;
+        assert!(reloaded.bury_new);
+        assert!(reloaded.bury_reviews);
+        assert!(reloaded.bury_interday);
+        assert_eq!(reloaded.max_interval, 3650);
+        assert!((reloaded.starting_ease - 2.6).abs() < 0.01);
+        assert_eq!(reloaded.leech_threshold, 6);
+        assert_eq!(reloaded.leech_action, 1);
+        assert_eq!(reloaded.timer_limit, 90);
+        assert!(reloaded.show_timer);
+
+        // Browse bulk methods: add_tags, remove_tags, all_tags, find_and_replace, reposition_cards, change_notetype_bulk, export_selected_apkg
+        let notes_page = session.browse("deck:Parity", BrowseMode::Notes, 0)?;
+        let note_ids: Vec<i64> = notes_page.rows.iter().map(|r| r.note_id).collect();
+        assert_eq!(note_ids.len(), 3);
+        let _ = session.add_tags(&note_ids, "beta gamma")?;
+        let tags = session.all_tags()?;
+        assert!(tags.iter().any(|t| t == "beta"));
+        assert!(tags.iter().any(|t| t == "gamma"));
+        let _ = session.remove_tags(&note_ids[..1], "gamma")?;
+        let _ = session.find_and_replace(&note_ids, "Front", "Prompt", Some("Front".into()))?;
+        let after_replace = session.browse("deck:Parity", BrowseMode::Notes, 0)?;
+        assert!(after_replace.rows.iter().all(|r| r.title.starts_with("Prompt")));
+
+        let cards_page = session.browse("deck:Parity", BrowseMode::Cards, 0)?;
+        let card_ids: Vec<i64> = cards_page.rows.iter().map(|r| r.key).collect();
+        let _ = session.reposition_cards(&card_ids, 100, 5, false, false)?;
+        let selected_apkg = dir.path().join("selected.apkg");
+        session.export_selected_apkg(&selected_apkg, &card_ids[..2], true, false, false)?;
+        assert!(selected_apkg.is_file());
+
+        let _ = session.change_notetype_bulk(&note_ids[..1], reversed.id)?;
+        let cards_after_nt = session.browse("deck:Parity", BrowseMode::Cards, 0)?;
+        assert_eq!(cards_after_nt.total, 4);
+
+        // Custom study presets
+        let custom_view = session.custom_study(deck_id, CustomStudyPreset::IncreaseNewLimit(5))?;
+        assert!(custom_view.message.is_some());
+        let _ = session.custom_study(
+            deck_id,
+            CustomStudyPreset::StudyByTag {
+                kind: CustomStudyCramKind::All,
+                limit: 10,
+                include_tags: vec!["beta".into()],
+                exclude_tags: vec![],
+            },
+        )?;
+
+        // Stats and summary + expanded fields
+        let (graphs, summary) = session.stats_and_summary("", 30)?;
+        assert_eq!(summary.days, 30);
+        assert!(graphs.today.is_some());
+        assert!(!summary.added_by_day.is_empty());
+        assert!(!summary.calendar.is_empty());
+        assert!(!summary.time_by_day.is_empty());
+
+        // Maintenance: check_database and create_backup
+        let problems = session.check_database()?;
+        assert!(problems.is_empty());
+        let backups = dir.path().join("backups");
+        let created = session.create_backup(&backups, true)?;
+        assert!(created);
+        assert!(std::fs::read_dir(&backups)?.count() >= 1);
         Ok(())
     }
 }

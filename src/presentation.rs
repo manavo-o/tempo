@@ -66,10 +66,41 @@ pub struct WebCard {
     pub has_hints: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardPayload {
+    pub html: String,
+    pub css: String,
+    pub side: &'static str,
+    pub template_number: u32,
+    pub dark: bool,
+    pub needs_mathjax: bool,
+    pub needs_image_occlusion: bool,
+}
+
 impl WebCard {
     /// Produces an isolated document. The host must supply the matching local-media origin.
     pub fn document(&self, answer: bool, comparison: Option<&str>) -> String {
         self.document_with_appearance(answer, comparison, false)
+    }
+
+    pub fn payload_with_appearance(
+        &self,
+        answer: bool,
+        comparison: Option<&str>,
+        dark: bool,
+    ) -> CardPayload {
+        let html = self.qa_html(answer, comparison);
+        let needs_mathjax = html.contains(r"\(") || html.contains(r"\[");
+        let needs_image_occlusion = html.contains("anki.imageOcclusion.setup");
+        CardPayload {
+            html,
+            css: self.css.clone(),
+            side: if answer { "answer" } else { "question" },
+            template_number: self.template_number,
+            dark,
+            needs_mathjax,
+            needs_image_occlusion,
+        }
     }
 
     pub fn document_with_appearance(
@@ -78,14 +109,18 @@ impl WebCard {
         comparison: Option<&str>,
         dark: bool,
     ) -> String {
-        let dark_class = if dark { " nightMode night_mode" } else { "" };
-        let html = self.qa_html(answer, comparison);
-        let math = if html.contains(r"\(") || html.contains(r"\[") {
+        let payload = self.payload_with_appearance(answer, comparison, dark);
+        let dark_class = if payload.dark {
+            " nightMode night_mode"
+        } else {
+            ""
+        };
+        let math = if payload.needs_mathjax {
             r#"<script defer src="/.tempo-mathjax.js"></script>"#
         } else {
             ""
         };
-        let occlusion = if html.contains("anki.imageOcclusion.setup") {
+        let occlusion = if payload.needs_image_occlusion {
             r#"<style>
 #image-occlusion-container { position:relative; display:inline-block; max-width:100%; }
 #image-occlusion-container img { display:block; height:auto; max-height:calc(100vh - 144px); }
@@ -94,7 +129,6 @@ impl WebCard {
         } else {
             ""
         };
-        let side = if answer { "answer" } else { "question" };
         format!(
             r#"<!doctype html><html class="mac{dark_class}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -104,8 +138,10 @@ impl WebCard {
 <div id="qa">{html}</div>
 <script>{CARD_RUNTIME_JS}</script>
 </body></html>"#,
-            css = self.css,
-            number = self.template_number
+            css = payload.css,
+            number = payload.template_number,
+            side = payload.side,
+            html = payload.html
         )
     }
 
@@ -312,13 +348,14 @@ fn web_side(
 ) -> (String, Vec<String>, Vec<TtsSpec>) {
     let (html, tags) = extract_av_tags(input, question, tr);
     let (html, _) = extract_latex(&html, svg);
-    let mut html = html.into_owned();
     let mut sounds = Vec::new();
     let mut tts_list = Vec::new();
+    if tags.is_empty() {
+        return (html.into_owned(), sounds, tts_list);
+    }
 
-    for (index, tag) in tags.into_iter().enumerate() {
-        let side = if question { 'q' } else { 'a' };
-        let marker = format!("[anki:play:{side}:{index}]");
+    let mut controls = Vec::with_capacity(tags.len());
+    for tag in tags {
         let control = match tag.value {
             Some(Value::SoundOrVideo(filename)) => {
                 let url = utf8_percent_encode(&filename, NON_ALPHANUMERIC).to_string();
@@ -353,10 +390,29 @@ fn web_side(
             }
             None => String::new(),
         };
-        html = html.replace(&marker, &control);
+        controls.push(control);
     }
 
-    (html, sounds, tts_list)
+    let prefix = if question { "[anki:play:q:" } else { "[anki:play:a:" };
+    let mut out = String::with_capacity(html.len() + controls.len() * 128);
+    let mut rest: &str = &html;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + prefix.len()..];
+        if let Some(close) = after_prefix.find(']')
+            && let Ok(index) = after_prefix[..close].parse::<usize>()
+            && let Some(control) = controls.get(index)
+        {
+            out.push_str(control);
+            rest = &after_prefix[close + 1..];
+        } else {
+            out.push_str(prefix);
+            rest = after_prefix;
+        }
+    }
+    out.push_str(rest);
+
+    (out, sounds, tts_list)
 }
 
 pub(crate) fn type_field(html: &str) -> Option<&str> {
@@ -486,6 +542,31 @@ mod tests {
         assert!(q_doc.contains("pycmd"));
         let a_doc = web.document_with_appearance(true, Some("<span>ok</span>"), false);
         assert_eq!(a_doc.matches("<span>ok</span>").count(), 2);
+        let payload = web.payload_with_appearance(true, Some("<span>ok</span>"), true);
+        assert_eq!(payload.side, "answer");
+        assert!(payload.dark);
+        assert_eq!(payload.html.matches("<span>ok</span>").count(), 2);
+    }
+
+    #[test]
+    fn web_side_single_pass_replaces_multiple_av_tags() {
+        let tr = I18n::template_only();
+        let Presentation::Web(web) = web_card(
+            "One [sound:a.mp3] Two [sound:b.mp3] Three [anki:tts lang=en_US]hi[/anki:tts]",
+            "Back",
+            "",
+            false,
+            1,
+            &tr,
+        ) else {
+            panic!("expected web card");
+        };
+        assert_eq!(web.front_sounds, vec!["a.mp3", "b.mp3"]);
+        assert_eq!(web.front_tts.len(), 1);
+        assert!(!web.front.contains("[anki:play:"));
+        assert!(web.front.contains("a.mp3"));
+        assert!(web.front.contains("b.mp3"));
+        assert!(web.front.contains("tempoPlayTts"));
     }
 
     #[test]

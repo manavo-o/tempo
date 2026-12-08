@@ -1,11 +1,12 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
 use futures_channel::oneshot;
 use tempo_review::study::{
-    DeckOptions, FilteredDeckConfig, Rating, StudySession, StudyView,
+    CustomStudyPreset, DeckOptions, FilteredDeckConfig, Rating, StudySession, StudyView,
 };
 
 pub enum Request {
@@ -43,6 +44,18 @@ pub enum Request {
     SetDeck(Vec<i64>, i64),
     ForgetCards(Vec<i64>, bool),
     SetDueDate(Vec<i64>, String),
+    #[allow(dead_code)]
+    CustomStudy(i64, CustomStudyPreset),
+    #[allow(dead_code)]
+    AddTags(Vec<i64>, String),
+    #[allow(dead_code)]
+    RemoveTags(Vec<i64>, String),
+    #[allow(dead_code)]
+    RepositionCards(Vec<i64>, u32, u32, bool, bool),
+    #[allow(dead_code)]
+    FindAndReplace(Vec<i64>, String, String, Option<String>),
+    #[allow(dead_code)]
+    ChangeNotetypeBulk(Vec<i64>, i64),
 }
 
 type CollectionJob = Box<dyn FnOnce(Option<&mut StudySession>) + Send>;
@@ -52,18 +65,95 @@ enum Job {
     Read(CollectionJob),
 }
 
+#[derive(Default)]
+struct JobQueues {
+    fast: VecDeque<Job>,
+    slow: VecDeque<Job>,
+    closed: bool,
+}
+
+struct PriorityInbox {
+    queues: Mutex<JobQueues>,
+    wake: Condvar,
+}
+
+impl PriorityInbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queues: Mutex::new(JobQueues::default()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn push_fast(&self, job: Job) {
+        let mut q = self.queues.lock().unwrap();
+        q.fast.push_back(job);
+        self.wake.notify_one();
+    }
+
+    fn push_slow(&self, job: Job) {
+        let mut q = self.queues.lock().unwrap();
+        q.slow.push_back(job);
+        self.wake.notify_one();
+    }
+
+    fn pop_or_prefetch(&self, session: &mut Option<StudySession>) -> Option<Job> {
+        let mut q = self.queues.lock().unwrap();
+        loop {
+            if let Some(job) = q.fast.pop_front().or_else(|| q.slow.pop_front()) {
+                return Some(job);
+            }
+            if q.closed {
+                return None;
+            }
+            if let Some(study) = session.as_mut() {
+                drop(q);
+                study.prefetch_next();
+                q = self.queues.lock().unwrap();
+                if let Some(job) = q.fast.pop_front().or_else(|| q.slow.pop_front()) {
+                    return Some(job);
+                }
+                if q.closed {
+                    return None;
+                }
+            }
+            q = self.wake.wait(q).unwrap();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let mut q = self.inbox.queues.lock().unwrap();
+        q.closed = true;
+        self.inbox.wake.notify_all();
+    }
+}
+
 pub struct Worker {
-    inbox: Sender<Job>,
+    inbox: Arc<PriorityInbox>,
+}
+
+fn is_slow_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Sync(..)
+            | Request::FullUpload(_)
+            | Request::FullDownload(_)
+            | Request::Import(_)
+            | Request::Restore(_)
+    )
 }
 
 impl Worker {
     pub fn start() -> Result<Self> {
-        let (inbox, jobs) = mpsc::channel();
+        let inbox = PriorityInbox::new();
+        let worker_inbox = inbox.clone();
         thread::Builder::new()
             .name("tempo-collection".into())
             .spawn(move || {
                 let mut session: Option<StudySession> = None;
-                for job in jobs {
+                while let Some(job) = worker_inbox.pop_or_prefetch(&mut session) {
                     let (request, reply) = match job {
                         Job::Study(request, reply) => (request, reply),
                         Job::Read(operation) => {
@@ -158,6 +248,20 @@ impl Worker {
                                     study.forget_cards(&ids, true, reset_reps)
                                 }
                                 Request::SetDueDate(ids, days) => study.set_due_date(&ids, &days),
+                                Request::CustomStudy(deck_id, preset) => {
+                                    study.custom_study(deck_id, preset)
+                                }
+                                Request::AddTags(ids, tags) => study.add_tags(&ids, &tags),
+                                Request::RemoveTags(ids, tags) => study.remove_tags(&ids, &tags),
+                                Request::RepositionCards(ids, start, step, random, shift) => {
+                                    study.reposition_cards(&ids, start, step, random, shift)
+                                }
+                                Request::FindAndReplace(ids, search, replace, field) => {
+                                    study.find_and_replace(&ids, &search, &replace, field)
+                                }
+                                Request::ChangeNotetypeBulk(ids, nt) => {
+                                    study.change_notetype_bulk(&ids, nt)
+                                }
                                 Request::Open(..) | Request::Restore(_) => unreachable!(),
                             }),
                     };
@@ -176,7 +280,22 @@ impl Worker {
         fn_on_worker: impl FnOnce(&mut StudySession) -> Result<T> + Send + 'static,
     ) -> oneshot::Receiver<Result<T>> {
         let (reply, result) = oneshot::channel();
-        let _ = self.inbox.send(Job::Read(Box::new(move |session| {
+        self.inbox.push_fast(Job::Read(Box::new(move |session| {
+            let response = session
+                .context("Open a collection first.")
+                .and_then(fn_on_worker);
+            let _ = reply.send(response);
+        })));
+        result
+    }
+
+    #[allow(dead_code)]
+    pub fn query_background<T: Send + 'static>(
+        &self,
+        fn_on_worker: impl FnOnce(&mut StudySession) -> Result<T> + Send + 'static,
+    ) -> oneshot::Receiver<Result<T>> {
+        let (reply, result) = oneshot::channel();
+        self.inbox.push_slow(Job::Read(Box::new(move |session| {
             let response = session
                 .context("Open a collection first.")
                 .and_then(fn_on_worker);
@@ -187,7 +306,41 @@ impl Worker {
 
     pub fn submit(&self, request: Request) -> oneshot::Receiver<Result<StudyView>> {
         let (reply, result) = oneshot::channel();
-        let _ = self.inbox.send(Job::Study(request, reply));
+        let slow = is_slow_request(&request);
+        let job = Job::Study(request, reply);
+        if slow {
+            self.inbox.push_slow(job);
+        } else {
+            self.inbox.push_fast(job);
+        }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn priority_inbox_runs_fast_jobs_before_slow_jobs() {
+        let inbox = PriorityInbox::new();
+        let (tx, rx) = mpsc::channel();
+        let tx_slow = tx.clone();
+        inbox.push_slow(Job::Read(Box::new(move |_| {
+            let _ = tx_slow.send("slow");
+        })));
+        let tx_fast = tx;
+        inbox.push_fast(Job::Read(Box::new(move |_| {
+            let _ = tx_fast.send("fast");
+        })));
+        let mut session = None;
+        for _ in 0..2 {
+            if let Some(Job::Read(op)) = inbox.pop_or_prefetch(&mut session) {
+                op(None);
+            }
+        }
+        assert_eq!(rx.recv().unwrap(), "fast");
+        assert_eq!(rx.recv().unwrap(), "slow");
     }
 }
