@@ -6304,6 +6304,7 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

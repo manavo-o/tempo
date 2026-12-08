@@ -5,9 +5,14 @@ edition = "2024"
 license = "AGPL-3.0-or-later"
 publish = false
 
+[lib]
+name = "tempo_review"
+crate-type = ["lib", "staticlib"]
+
 [features]
 default = []
 mcp = ["dep:serde_json"]
+ffi = ["dep:serde", "dep:serde_json"]
 desktop = ["dep:gpui", "dep:wry", "dep:mime_guess", "dep:futures-channel", "mcp", "dep:unicode-segmentation"]
 
 [dependencies]
@@ -17,6 +22,7 @@ anyhow = "1"
 html-escape = "0.2"
 imagesize = "0.13"
 futures-channel = { version = "0.3", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 percent-encoding = "2"
 tempfile = "3"

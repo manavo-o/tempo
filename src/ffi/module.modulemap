@@ -1,0 +1,4 @@
+module TempoFFI {
+    header "tempo_ffi.h"
+    export *
+}
