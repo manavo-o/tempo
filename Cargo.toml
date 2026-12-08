@@ -7,7 +7,8 @@ publish = false
 
 [features]
 default = []
-desktop = ["dep:gpui", "dep:wry", "dep:mime_guess", "dep:futures-channel", "dep:serde_json", "dep:unicode-segmentation"]
+mcp = ["dep:serde_json"]
+desktop = ["dep:gpui", "dep:wry", "dep:mime_guess", "dep:futures-channel", "mcp", "dep:unicode-segmentation"]
 
 [dependencies]
 anki = { path = ".upstream/anki/rslib", features = ["rustls"] }

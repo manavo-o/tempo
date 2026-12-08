@@ -85,19 +85,6 @@ impl Surface {
         self.ipc_waker.replace(Some(Arc::new(waker)));
     }
 
-    pub fn show(&mut self, document: String, media: Arc<Path>) {
-        self.revision += 1;
-        let payload = extract_card_payload(&document);
-        let page = Page {
-            path: format!("{DOCUMENT_PATH}{}", self.revision),
-            html: Some(Arc::from(document.into_bytes())),
-            payload,
-            media,
-        };
-        self.current.replace(Some(page));
-        self.error = None;
-    }
-
     /// Updates the card directly from a pre-parsed `CardPayload`, avoiding HTML re-parsing.
     #[allow(dead_code)]
     pub fn show_payload(&mut self, payload: CardPayload, media: Arc<Path>) {
@@ -281,6 +268,7 @@ fn is_allowed_navigation(url: &str, page_path: Option<&str>) -> bool {
     path == SHELL_PATH || page_path == Some(path)
 }
 
+#[cfg(test)]
 fn extract_card_payload(document: &str) -> CardPayload {
     let dark = document.contains("nightMode");
     let html_class = extract_attr_around(document, "<html class=\"", "\"")
@@ -313,6 +301,7 @@ fn extract_card_payload(document: &str) -> CardPayload {
     }
 }
 
+#[cfg(test)]
 fn extract_attr_around<'a>(haystack: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
     let (_, after) = haystack.split_once(prefix)?;
     let (value, _) = after.split_once(suffix)?;

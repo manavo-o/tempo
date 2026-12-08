@@ -12,6 +12,9 @@ mod web;
 #[cfg(target_os = "macos")]
 #[path = "tempo/worker.rs"]
 mod worker;
+#[cfg(target_os = "macos")]
+#[path = "tempo/mcp_server.rs"]
+mod mcp_server;
 
 #[cfg(target_os = "macos")]
 #[path = "tempo/input.rs"]

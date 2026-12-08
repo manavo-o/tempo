@@ -103,16 +103,6 @@ pub fn set_waker(waker: impl Fn() + Send + Sync + 'static) {
     }
 }
 
-/// Attaches the native macOS Liquid Glass backdrop and SwiftUI navigation bar to `window`.
-pub fn attach_window(
-    window: &Window,
-    dark: bool,
-    active: MacScreen,
-    tx: UnboundedSender<MacScreen>,
-) {
-    attach_window_inner(window, dark, active, tx, None);
-}
-
 /// Attaches the native macOS Liquid Glass backdrop and SwiftUI navigation bar with a per-window waker.
 #[allow(dead_code)]
 pub fn attach_window_with_waker(

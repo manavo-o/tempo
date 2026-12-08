@@ -5,6 +5,7 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use futures_channel::oneshot;
+use tempo_review::mcp::{McpOutcome, handle_json_rpc};
 use tempo_review::study::{
     CustomStudyPreset, DeckOptions, FilteredDeckConfig, Rating, StudySession, StudyView,
 };
@@ -63,6 +64,10 @@ type CollectionJob = Box<dyn FnOnce(Option<&mut StudySession>) + Send>;
 enum Job {
     Study(Request, oneshot::Sender<Result<StudyView>>),
     Read(CollectionJob),
+    Mcp {
+        request: String,
+        reply: oneshot::Sender<McpOutcome>,
+    },
 }
 
 #[derive(Default)]
@@ -72,9 +77,12 @@ struct JobQueues {
     closed: bool,
 }
 
+type McpNotifier = Arc<dyn Fn() + Send + Sync>;
+
 struct PriorityInbox {
     queues: Mutex<JobQueues>,
     wake: Condvar,
+    mcp_notify: Mutex<Option<McpNotifier>>,
 }
 
 impl PriorityInbox {
@@ -82,7 +90,21 @@ impl PriorityInbox {
         Arc::new(Self {
             queues: Mutex::new(JobQueues::default()),
             wake: Condvar::new(),
+            mcp_notify: Mutex::new(None),
         })
+    }
+
+    fn set_mcp_notifier(&self, cb: McpNotifier) {
+        if let Ok(mut guard) = self.mcp_notify.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn notify_mcp_mutation(&self) {
+        let cb = self.mcp_notify.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
     }
 
     fn push_fast(&self, job: Job) {
@@ -134,6 +156,19 @@ pub struct Worker {
     inbox: Arc<PriorityInbox>,
 }
 
+#[derive(Clone)]
+pub struct WorkerHandle {
+    inbox: Arc<PriorityInbox>,
+}
+
+impl WorkerHandle {
+    pub fn mcp_request(&self, request: String) -> oneshot::Receiver<McpOutcome> {
+        let (reply, result) = oneshot::channel();
+        self.inbox.push_fast(Job::Mcp { request, reply });
+        result
+    }
+}
+
 fn is_slow_request(request: &Request) -> bool {
     matches!(
         request,
@@ -158,6 +193,14 @@ impl Worker {
                         Job::Study(request, reply) => (request, reply),
                         Job::Read(operation) => {
                             operation(session.as_mut());
+                            continue;
+                        }
+                        Job::Mcp { request, reply } => {
+                            let outcome = handle_json_rpc(session.as_mut(), &request);
+                            if outcome.mutated {
+                                worker_inbox.notify_mcp_mutation();
+                            }
+                            let _ = reply.send(outcome);
                             continue;
                         }
                     };
@@ -302,6 +345,21 @@ impl Worker {
             let _ = reply.send(response);
         })));
         result
+    }
+
+    pub fn handle(&self) -> WorkerHandle {
+        WorkerHandle {
+            inbox: self.inbox.clone(),
+        }
+    }
+
+    pub fn set_mcp_notifier(&self, cb: impl Fn() + Send + Sync + 'static) {
+        self.inbox.set_mcp_notifier(Arc::new(cb));
+    }
+
+    #[allow(dead_code)]
+    pub fn mcp_request(&self, request: String) -> oneshot::Receiver<McpOutcome> {
+        self.handle().mcp_request(request)
     }
 
     pub fn submit(&self, request: Request) -> oneshot::Receiver<Result<StudyView>> {

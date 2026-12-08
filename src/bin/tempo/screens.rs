@@ -141,21 +141,44 @@ struct CachedNativeCard {
     back: CachedNativeFace,
 }
 
-fn load_autoplay_pref(folder: &Path) -> bool {
-    let path = folder.join("prefs.json");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return true;
-    };
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("autoplay").and_then(|b| b.as_bool()))
-        .unwrap_or(true)
+pub(super) struct Prefs {
+    pub(super) autoplay: bool,
+    pub(super) mcp_enabled: bool,
+    pub(super) mcp_port: u16,
 }
 
-fn save_autoplay_pref(folder: &Path, autoplay: bool) {
+pub(super) fn load_prefs(folder: &Path) -> Prefs {
+    let path = folder.join("prefs.json");
+    let parsed = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let autoplay = parsed
+        .as_ref()
+        .and_then(|v| v.get("autoplay").and_then(|b| b.as_bool()))
+        .unwrap_or(true);
+    let mcp_enabled = parsed
+        .as_ref()
+        .and_then(|v| v.get("mcp_enabled").and_then(|b| b.as_bool()))
+        .unwrap_or(true);
+    let pref_port = parsed
+        .as_ref()
+        .and_then(|v| v.get("mcp_port").and_then(|n| n.as_u64()))
+        .and_then(|n| u16::try_from(n).ok());
+    Prefs {
+        autoplay,
+        mcp_enabled,
+        mcp_port: crate::mcp_server::resolve_mcp_port(pref_port),
+    }
+}
+
+pub(super) fn save_prefs(folder: &Path, prefs: &Prefs) {
     let _ = std::fs::create_dir_all(folder);
     let path = folder.join("prefs.json");
-    let json = serde_json::json!({ "autoplay": autoplay });
+    let json = serde_json::json!({
+        "autoplay": prefs.autoplay,
+        "mcp_enabled": prefs.mcp_enabled,
+        "mcp_port": prefs.mcp_port,
+    });
     let _ = std::fs::write(path, json.to_string());
 }
 
@@ -218,6 +241,9 @@ pub(super) struct Desktop {
     db_check_result: Option<Vec<String>>,
     backup_status: Option<String>,
     autoplay: bool,
+    pub(super) mcp_enabled: bool,
+    pub(super) mcp_port: u16,
+    mcp_copied: Option<&'static str>,
     audio: Option<Child>,
     collapsed: HashSet<i64>,
     expand_epoch: u64,
@@ -239,7 +265,7 @@ pub(super) struct Desktop {
 
 impl Desktop {
     pub(super) fn new(theme: Theme, folder: PathBuf, cx: &mut App) -> Self {
-        let autoplay = load_autoplay_pref(&folder);
+        let prefs = load_prefs(&folder);
         let theme_idx = Theme::ALL.iter().position(|t| *t == theme).unwrap_or(0) as f32;
         Self {
             screen: Screen::Decks,
@@ -301,7 +327,10 @@ impl Desktop {
             unused_media: None,
             db_check_result: None,
             backup_status: None,
-            autoplay,
+            autoplay: prefs.autoplay,
+            mcp_enabled: prefs.mcp_enabled,
+            mcp_port: prefs.mcp_port,
+            mcp_copied: None,
             audio: None,
             collapsed: Default::default(),
             expand_epoch: 0,
@@ -405,6 +434,7 @@ impl Desktop {
             || self.deck_menu.is_some()
             || self.review_edit
             || self.flag_menu
+            || self.review_more_open
     }
 
     pub(super) fn close_active_modal(&mut self) -> bool {
@@ -438,6 +468,9 @@ impl Desktop {
             Some("Edit Note".into())
         } else if self.flag_menu {
             self.flag_menu = false;
+            None
+        } else if self.review_more_open {
+            self.review_more_open = false;
             None
         } else {
             return false;
@@ -809,7 +842,7 @@ impl Tempo {
         );
     }
 
-    fn load_note_types(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn load_note_types(&self, window: &Window, cx: &mut Context<Self>) {
         if !self.desktop.models.is_empty() {
             return;
         }
@@ -871,7 +904,7 @@ impl Tempo {
         );
     }
 
-    fn load_all_tags(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn load_all_tags(&self, window: &Window, cx: &mut Context<Self>) {
         self.read(
             window,
             cx,
@@ -884,7 +917,7 @@ impl Tempo {
         );
     }
 
-    fn load_stats(&self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn load_stats(&self, window: &Window, cx: &mut Context<Self>) {
         let days = self.desktop.stats_days;
         let query = self.desktop.stats_query.clone();
         self.read(
@@ -2726,8 +2759,9 @@ impl Tempo {
                     control("rev-more", "More ▾", colors, self.desktop.review_more_open)
                         .h(px(25.))
                         .px(px(7.))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.desktop.review_more_open = !this.desktop.review_more_open;
+                            this.update_surface(window, cx);
                             cx.notify();
                         })),
                 )
@@ -2751,18 +2785,21 @@ impl Tempo {
                             .child(grouped_control("rev-info", "Card Info (I)", colors, false).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.desktop.review_more_open = false;
+                                    this.update_surface(window, cx);
                                     this.open_current_card_info(window, cx);
                                 }),
                             ))
                             .child(grouped_control("rev-bury", "Bury (-)", colors, false).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.desktop.review_more_open = false;
+                                    this.update_surface(window, cx);
                                     this.bury_current_card(window, cx);
                                 }),
                             ))
                             .child(grouped_control("rev-suspend", "Suspend (@)", colors, false).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.desktop.review_more_open = false;
+                                    this.update_surface(window, cx);
                                     this.suspend_current_card(window, cx);
                                 }),
                             ))
@@ -2781,6 +2818,7 @@ impl Tempo {
                             .child(grouped_control("rev-forget", "Forget Card", colors, false).on_click(
                                 cx.listener(move |this, _, window, cx| {
                                     this.desktop.review_more_open = false;
+                                    this.update_surface(window, cx);
                                     this.submit(Request::ForgetCards(vec![card_id], false), window, cx);
                                 }),
                             ))
@@ -4760,11 +4798,19 @@ impl Tempo {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.desktop.autoplay = !this.desktop.autoplay;
-                                    save_autoplay_pref(&this.desktop.folder, this.desktop.autoplay);
+                                    save_prefs(
+                                        &this.desktop.folder,
+                                        &Prefs {
+                                            autoplay: this.desktop.autoplay,
+                                            mcp_enabled: this.desktop.mcp_enabled,
+                                            mcp_port: this.desktop.mcp_port,
+                                        },
+                                    );
                                     cx.notify();
                                 })),
                             ),
                     )
+                    .child(self.preferences_mcp_section(colors, cx))
                     .child(
                         div()
                             .rounded(px(12.))
@@ -4914,6 +4960,153 @@ impl Tempo {
                                 ))
                             }),
                     ),
+            )
+    }
+
+    fn toggle_mcp_server(&mut self) {
+        self.desktop.mcp_enabled = !self.desktop.mcp_enabled;
+        save_prefs(
+            &self.desktop.folder,
+            &Prefs {
+                autoplay: self.desktop.autoplay,
+                mcp_enabled: self.desktop.mcp_enabled,
+                mcp_port: self.desktop.mcp_port,
+            },
+        );
+        if self.desktop.mcp_enabled {
+            self.mcp_server = Some(crate::mcp_server::McpServer::start(
+                self.desktop.mcp_port,
+                self.worker.handle(),
+            ));
+        } else if let Some(mut server) = self.mcp_server.take() {
+            server.stop();
+        }
+    }
+
+    fn preferences_mcp_section(&mut self, colors: Palette, cx: &mut Context<Self>) -> Div {
+        let port = self.desktop.mcp_port;
+        let endpoint = crate::mcp_server::mcp_endpoint_url(port);
+        let status = self
+            .mcp_server
+            .as_ref()
+            .map(|s| s.status().clone())
+            .unwrap_or(crate::mcp_server::McpServerStatus::Stopped);
+
+        let (status_label, status_color) = match &status {
+            crate::mcp_server::McpServerStatus::Running(p) => (
+                format!("Running on port {p}"),
+                gpui::Hsla::from(rgb(colors.accent)),
+            ),
+            crate::mcp_server::McpServerStatus::Stopped => {
+                ("Stopped".to_owned(), gpui::Hsla::from(rgb(colors.subdued)))
+            }
+            crate::mcp_server::McpServerStatus::Error(err) => {
+                (format!("Port error: {err}"), colors.red())
+            }
+        };
+
+        div()
+            .rounded(px(12.))
+            .bg(colors.elevated_bg())
+            .border_1()
+            .border_color(colors.hairline())
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(label("Built-in MCP Server", colors))
+                    .child(
+                        control(
+                            "pref-mcp-toggle",
+                            if self.desktop.mcp_enabled {
+                                "✓ Enabled"
+                            } else {
+                                "Enable MCP Server"
+                            },
+                            colors,
+                            self.desktop.mcp_enabled,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_mcp_server();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(colors.text))
+                            .child(endpoint.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(status_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        control(
+                            "pref-mcp-copy-url",
+                            if self.desktop.mcp_copied == Some("url") {
+                                "✓ Copied Endpoint"
+                            } else {
+                                "Copy Endpoint"
+                            },
+                            colors,
+                            self.desktop.mcp_copied == Some("url"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                crate::mcp_server::mcp_endpoint_url(this.desktop.mcp_port),
+                            ));
+                            this.desktop.mcp_copied = Some("url");
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        control(
+                            "pref-mcp-copy-config",
+                            if self.desktop.mcp_copied == Some("config") {
+                                "✓ Copied MCP Config"
+                            } else {
+                                "Copy MCP Config"
+                            },
+                            colors,
+                            self.desktop.mcp_copied == Some("config"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                crate::mcp_server::mcp_config_json(this.desktop.mcp_port),
+                            ));
+                            this.desktop.mcp_copied = Some("config");
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(colors.subdued))
+                    .child("Connect Claude Desktop, Cursor, or Antigravity via HTTP or `tempo --mcp`."),
             )
     }
 

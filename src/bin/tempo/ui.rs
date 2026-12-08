@@ -17,6 +17,7 @@ use gpui::{
 use tempo_review::presentation::Presentation;
 use tempo_review::study::{Rating, StudyView};
 
+use crate::mcp_server::{McpServer, resolve_mcp_port, run_stdio_mcp};
 use crate::web::Surface;
 use crate::worker::{Request, Worker};
 
@@ -70,6 +71,32 @@ pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let arg = args.next();
     let initial = match arg.as_deref().and_then(|arg| arg.to_str()) {
+        Some("--mcp") => {
+            let folder = support_directory()?;
+            let prefs = screens::load_prefs(&folder);
+            let mut port_override: Option<u16> = None;
+            let mut collection_path: Option<PathBuf> = None;
+            while let Some(next) = args.next() {
+                if next.to_str() == Some("--port") {
+                    let raw = args
+                        .next()
+                        .context("Usage: tempo --mcp [--port PORT] [COLLECTION.anki2]")?;
+                    let parsed = raw
+                        .to_str()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .filter(|&p| p > 0)
+                        .context("Invalid --port value.")?;
+                    port_override = Some(parsed);
+                } else if collection_path.is_none() {
+                    collection_path = Some(PathBuf::from(next));
+                } else {
+                    anyhow::bail!("Unexpected command-line argument.");
+                }
+            }
+            let port = port_override.unwrap_or_else(|| resolve_mcp_port(Some(prefs.mcp_port)));
+            let path = collection_path.unwrap_or_else(|| folder.join("collection.anki2"));
+            return run_stdio_mcp(port, path);
+        }
         Some("--prepare-demo") => {
             let path = args
                 .next()
@@ -95,7 +122,7 @@ pub fn run() -> Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "tempo [COLLECTION.anki2 | --demo PATH.anki2 | --empty PATH.anki2 | --prepare-demo PATH.anki2]"
+                "tempo [COLLECTION.anki2 | --demo PATH.anki2 | --empty PATH.anki2 | --prepare-demo PATH.anki2 | --mcp [--port PORT] [COLLECTION.anki2]]"
             );
             return Ok(());
         }
@@ -198,9 +225,36 @@ pub fn run() -> Result<()> {
                         let wake = web_wake.clone();
                         web.borrow_mut().set_ipc_waker(move || wake.notify());
                     }
+                    let mcp_wake = WakeSignal::new();
+                    {
+                        let wake = mcp_wake.clone();
+                        worker.set_mcp_notifier(move || wake.notify());
+                    }
+                    cx.spawn_in(window, async move |app, cx| {
+                        loop {
+                            mcp_wake.wait().await;
+                            let keep_going = app
+                                .update_in(cx, |this: &mut Tempo, window, cx| {
+                                    this.refresh_after_mcp(window, cx);
+                                })
+                                .is_ok();
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    let desktop = Desktop::new(theme, folder, cx);
+                    let mcp_server = if desktop.mcp_enabled {
+                        Some(McpServer::start(desktop.mcp_port, worker.handle()))
+                    } else {
+                        None
+                    };
                     let mut app = Tempo {
                         worker,
-                        desktop: Desktop::new(theme, folder, cx),
+                        desktop,
+                        mcp_server,
+                        pending_mcp_refresh: false,
                         focus,
                         view: None,
                         error: None,
@@ -238,6 +292,8 @@ pub fn run() -> Result<()> {
 struct Tempo {
     worker: Worker,
     desktop: Desktop,
+    mcp_server: Option<McpServer>,
+    pending_mcp_refresh: bool,
     focus: FocusHandle,
     view: Option<StudyView>,
     busy: bool,
@@ -259,6 +315,14 @@ struct Tempo {
 }
 
 impl Tempo {
+    fn refresh_after_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            self.pending_mcp_refresh = true;
+            return;
+        }
+        self.submit(Request::Refresh, window, cx);
+    }
+
     fn submit(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -345,7 +409,12 @@ impl Tempo {
                             this.load_today(window, cx);
                         }
                         if table_changed && this.desktop.screen == Screen::Browse {
+                            this.load_note_types(window, cx);
+                            this.load_all_tags(window, cx);
                             this.search(window, cx);
+                        }
+                        if table_changed && this.desktop.screen == Screen::Stats {
+                            this.load_stats(window, cx);
                         }
                         this.update_surface(window, cx);
                         this.autoplay_current();
@@ -362,6 +431,9 @@ impl Tempo {
                     this.desktop.focus_first(window, cx);
                 } else {
                     this.focus.focus(window);
+                }
+                if std::mem::take(&mut this.pending_mcp_refresh) {
+                    this.submit(Request::Refresh, window, cx);
                 }
                 cx.notify();
             });

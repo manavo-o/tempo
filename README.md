@@ -28,6 +28,53 @@ Choose **Light**, **Dark**, or **High contrast** under **Preferences**. Tempo re
 
 The interface uses Anki’s central deck table, New/Learn/Due count colors, study overview, and neutral surfaces. The color research treated purple gradients as an aesthetic convention to avoid, with Anki’s interface as the direct visual reference. [Anki desktop manual](https://docs.ankiweb.net/manual/studying) · [Anki desktop example](https://forums.ankiweb.net/t/decks-new-learn-due-buttons-are-unresponsive/55647) · [HTTP Archive analysis](https://cdn.httparchive.org/v1/static/almanac/ebooks/web_almanac_2025_en.pdf#page=100)
 
+## Built-in MCP server
+
+Tempo includes a built-in Model Context Protocol (MCP, JSON-RPC 2.0) server so AI clients such as Claude Desktop, Cursor, or Antigravity can inspect, import, create, and edit decks and notes.
+
+### Connect via HTTP (desktop app)
+
+When the desktop app is running, the MCP server is enabled by default on `http://127.0.0.1:17325/mcp` (health check at `GET /health`). Set `TEMPO_MCP_PORT` before launch (or `mcp_port` in `prefs.json`) to use another port. Open **Preferences** (`Command-comma`) to toggle the **Built-in MCP Server**, check its status, or click **Copy Endpoint** / **Copy MCP Config**:
+
+```json
+{
+  "mcpServers": {
+    "tempo": {
+      "url": "http://127.0.0.1:17325/mcp"
+    }
+  }
+}
+```
+
+Changes made over MCP automatically refresh the open **Decks**, **Browse**, **Study**, and **Stats** views.
+
+### Connect via stdio (`tempo --mcp`)
+
+For stdio MCP clients, run `tempo --mcp [--port PORT] [COLLECTION.anki2]`:
+
+```json
+{
+  "mcpServers": {
+    "tempo": {
+      "command": "/Applications/Tempo.app/Contents/MacOS/tempo",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+If the Tempo desktop app is already listening on that port, `tempo --mcp` proxies requests to `http://127.0.0.1:<port>/mcp` so both share the open collection; otherwise it opens the specified `.anki2` file (or the default collection) directly.
+
+### Tools and resources
+
+- **Collection & maintenance**: `get_collection_status`, `get_stats`, `check_database`, `create_backup`, `undo`, `redo`
+- **Decks & presets**: `list_decks`, `create_deck`, `rename_deck`, `delete_deck`, `get_deck_description`, `set_deck_description`, `list_presets`, `get_deck_config`, `update_deck_config`, `assign_preset`
+- **Note types**: `list_note_types`, `get_note_type`, `create_note_type`
+- **Notes & cards**: `search_cards`, `get_note`, `get_card`, `create_note`, `create_notes` (batch), `edit_note`, `delete_notes`, `list_tags`, `add_tags`, `remove_tags`, `find_and_replace`, `suspend_cards`, `unsuspend_cards`, `bury_cards`, `set_card_deck`, `set_card_flag`, `forget_cards`, `set_due_date`, `reposition_cards`
+- **Import, export & media**: `import_apkg`, `export_apkg`, `add_media_file`, `list_unused_media`, `trash_unused_media`
+- **Study**: `get_due_card`, `answer_card`
+- **Resources**: `tempo://collection/summary`, `tempo://decks`, `tempo://note-types`, `tempo://tags`
+
 ## Rendering and performance
 
 - Rust parses plain text, common inline formatting, line breaks, stock clozes, and a checked subset of card CSS into GPUI text and style runs. Simple local PNG, JPEG, and WebP cards use GPUI’s image path within size limits.

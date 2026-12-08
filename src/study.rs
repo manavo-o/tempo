@@ -248,6 +248,18 @@ impl StudySession {
         &self.path
     }
 
+    #[cfg(feature = "mcp")]
+    pub(crate) fn pending_ticket(&self) -> Option<u64> {
+        self.pending.as_ref().map(|p| p.ticket)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn add_media_bytes(&mut self, filename: &str, data: &[u8]) -> Result<String> {
+        let stored = self.col().media()?.add_file(filename, data)?;
+        self.image_cache.clear();
+        Ok(stored.to_string())
+    }
+
     pub(crate) fn invalidate_study_caches(&mut self) {
         self.browse_index = None;
         self.last_stats = None;
